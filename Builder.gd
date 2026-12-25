@@ -24,6 +24,7 @@ var _kd := FOG_DIM               # hệ số lớp MỜ (0 nếu tắt sương m
 var _fps_label: Label            # hiển thị FPS
 var _menu: Control               # bảng Debug (các toggle)
 const TEAM_COLOR := ["Blue", "Red"]
+var cmds := Commands.new()      # lớp lệnh (mọi thao tác người chơi)
 var local_team := 0              # phe của người ngồi ở máy này (0 = Xanh, 1 = Đỏ)
 var ai_team: int:
 	get: return 1 - local_team
@@ -129,6 +130,9 @@ var _cells := {}         # debug: nhãn CHÍNH theo ô (Vector2i -> {idx,c,s}) �
 
 func dbg(cell: Vector2i, idx: int, col: Color, sz: int) -> void:
 	_cells[cell] = {"idx": idx, "c": col, "s": sz}   # last-write-wins: mỗi ô 1 số (tile đang hiện)
+
+func _init() -> void:
+	cmds.game = self
 
 func _ready() -> void:
 	if "--team=1" in OS.get_cmdline_user_args(): local_team = 1   # thử chơi phe Đỏ (debug)
@@ -504,8 +508,7 @@ func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
 		_set_selected(f); return       # tap 1 lính (kể cả con TRONG nhóm) → bỏ nhóm, chọn RIÊNG con đó
 	# 1) ĐÃ CHỌN + chạm vùng có ĐỊCH → ưu tiên ĐÁNH (dù đè quân mình) → hết nhầm khi hỗn chiến
 	if have and enemy != null:
-		for u in _selected:
-			if is_instance_valid(u): u.command_attack(enemy)
+		_send({"type": "attack", "target": cmds.id_of(enemy)})
 		_spawn_move_marker(w, "attack")
 		return
 	# 2) Chạm trúng NHÀ
@@ -513,8 +516,7 @@ func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
 	if bld != null:
 		if bld.team != local_team:                       # nhà ĐỊCH → cả nhóm đánh
 			if have:
-				for u in _selected:
-					if is_instance_valid(u): u.command_attack(bld)
+				_send({"type": "attack", "target": cmds.id_of(bld)})
 				_spawn_move_marker(w, "attack")
 			return
 		if dbl_hint:                            # DOUBLE-CLICK → mở menu (kể cả nhà ĐANG XÂY) để Phá dỡ
@@ -524,16 +526,10 @@ func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
 			for u in _selected:
 				if is_instance_valid(u) and u.kind == "Archer": archers.append(u)
 			if not archers.is_empty():
-				bld.garrison = bld.garrison.filter(func(a): return is_instance_valid(a) and not a.is_dead())
-				for a in archers:
-					if bld.garrison.size() >= 2: break
-					if a in bld.garrison: continue
-					bld.garrison.append(a)
-					a.command_garrison(bld, bld.garrison_slot(bld.garrison.size() - 1))
+				_send({"type": "garrison", "target": cmds.id_of(bld)})
 				return
 		if have and _has_pawn_selected() and bld.needs_work():   # nhà mình cần thợ → xây/sửa
-			for u in _selected:
-				if is_instance_valid(u) and u.kind == "Pawn": u.command_build(bld)
+			_send({"type": "work", "target": cmds.id_of(bld)})
 			return
 		_select_building(bld)                   # nhà mình đã xây → menu sản xuất
 		return
@@ -541,11 +537,10 @@ func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
 	if have:
 		var res := _resource_at(w)
 		if res != null and _has_pawn_selected():
-			for u in _selected:
-				if is_instance_valid(u) and u.kind == "Pawn": u.command_gather(res)
+			_send({"type": "gather", "target": cmds.id_of(res)})
 			_spawn_move_marker(res.global_position, "tool", str(res.get_meta("tool")))
 		else:
-			_command_move_group(w)                         # cả nhóm đi (đội hình lệch nhau)
+			_send({"type": "move", "pos": w})            # cả nhóm đi (đội hình lệch nhau)
 			_spawn_move_marker(w)
 
 # Hiệu ứng ra-lệnh-đi (move marker): vẽ bằng code (MoveMarker) — vòng tròn loang + chevron chỉ xuống.
@@ -631,18 +626,15 @@ func _has_pawn_selected() -> bool:
 		if is_instance_valid(u) and u.kind == "Pawn": return true
 	return false
 
-# Cả nhóm đi tới quanh điểm w theo ĐỘI HÌNH lưới (lệch nhau ~0.9 ô) để ko dồn 1 chỗ.
-func _command_move_group(w: Vector2) -> void:
-	var units: Array = []
-	for u in _selected:
-		if is_instance_valid(u): units.append(u)
-	if units.is_empty(): return
-	var cols: int = int(ceil(sqrt(float(units.size()))))
-	var rows: int = int(ceil(float(units.size()) / cols))
-	for i in range(units.size()):
-		var col := i % cols; var row := i / cols
-		var off := Vector2(col - (cols - 1) * 0.5, row - (rows - 1) * 0.5) * 0.9 * PPU
-		units[i].command_move(w + off)
+# Gửi lệnh của người chơi ở máy này (sau này máy khách sẽ gửi qua mạng tại đây).
+func send_command(cmd: Dictionary) -> String:
+	var err := cmds.run(local_team, cmd)
+	if err != "" and err != Commands.IGNORED: _show_msg(err)
+	return err
+
+func _send(cmd: Dictionary) -> String:       # lệnh cho các lính đang chọn
+	cmd["units"] = cmds.ids_of(_selected)
+	return send_command(cmd)
 
 # Nút điều khiển trên màn hình (CanvasLayer → cố định, ko bị camera zoom).
 const GAME_VERSION := "v0.1 build 8"
@@ -867,10 +859,7 @@ func _mk_destroy_slot(b) -> Control:
 
 # Phá nhà mình: đang xây → HOÀN gỗ; rồi cho nổ (nhả ô đi được).
 func _destroy_building(b) -> void:
-	if not is_instance_valid(b) or b.btype == "castle": return
-	if not b.is_built():                              # đang xây → hoàn lại gỗ đã bỏ
-		add_resource("Wood", int(BUILD_INFO[b.btype]["cost"]))
-	b.take_damage(b.max_hp * 2.0)                     # giết → nổ + trả ô đi được
+	if send_command({"type": "destroy", "building": cmds.id_of(b)}) != "": return
 	_prod_panel.visible = false; _sel_building = null
 	_clear_selection()
 
@@ -949,38 +938,23 @@ func _update_prod_cards() -> void:
 		card["count"].text = ("x%d" % c) if c > 0 else ""
 		card["bar"].value = _sel_building.progress_of(kind) * 100.0
 
-func _unit_count() -> int:
+func _unit_count(team: int) -> int:
 	var n := 0
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == local_team and not f.is_dead(): n += 1
+		if is_instance_valid(f) and f.team == team and not f.is_dead(): n += 1
 	return n
 
-func _total_queued() -> int:   # CHỈ đếm hàng đợi của NGƯỜI CHƠI (team 0), ko tính nhà AI
+func _total_queued(team: int) -> int:   # CHỈ đếm hàng đợi của NGƯỜI CHƠI (team 0), ko tính nhà AI
 	var n := 0
 	for b in get_tree().get_nodes_in_group("building"):
-		if is_instance_valid(b) and b.team == local_team and b.has_method("queue_count"): n += b.queue.size()
+		if is_instance_valid(b) and b.team == team and b.has_method("queue_count"): n += b.queue.size()
 	return n
 
 func _buy_unit(b, kind: String) -> void:
-	if not is_instance_valid(b): return
-	var info: Dictionary = UNIT_INFO[kind]
-	if _unit_count() + _total_queued() >= team_cap[local_team]:
-		_show_msg("Population full! (build more Houses)"); return
-	for k in info["cost"]:
-		if team_res[local_team].get(k, 0) < int(info["cost"][k]):
-			_show_msg("Not enough %s!" % str(RES_VN.get(k, k))); return
-	for k in info["cost"]:
-		team_res[local_team][k] -= int(info["cost"][k])
-		if _res_labels.has(k): _res_labels[k].text = str(team_res[local_team][k])
-	b.enqueue(kind, float(info["time"]))
+	send_command({"type": "train", "building": cmds.id_of(b), "kind": kind})
 
 func _cancel_unit(b, kind: String) -> void:
-	if not is_instance_valid(b): return
-	if b.cancel_one(kind):                       # hủy 1 → TRẢ resource
-		var info: Dictionary = UNIT_INFO[kind]
-		for k in info["cost"]:
-			team_res[local_team][k] = team_res[local_team].get(k, 0) + int(info["cost"][k])
-			if _res_labels.has(k): _res_labels[k].text = str(team_res[local_team][k])
+	send_command({"type": "cancel", "building": cmds.id_of(b), "kind": kind})
 
 func spawn_unit_front(b, kind: String) -> void:   # unit ĐI RA TỪ cửa nhà rồi dừng ở ô trống phía trước
 	if not is_instance_valid(b): return
@@ -1240,6 +1214,9 @@ func _set_sfx_vol(v: float) -> void:
 	_sfx_vol = clampf(v, 0.0, 1.0)
 	_save_volumes()
 
+func refresh_res_hud() -> void:
+	for k in _res_labels: _res_labels[k].text = str(team_res[local_team][k])
+
 func add_resource(type: String, n: int) -> void:   # nông dân giao hàng → +n đúng loại + cập nhật HUD
 	if not team_res[local_team].has(type): return
 	team_res[local_team][type] += n
@@ -1327,9 +1304,10 @@ func _first_pawn() -> Fighter:
 	return null
 
 # Ô xây hợp lệ: đất, KO ven nước / KO ranh giới cao nguyên / KO đè vật cản (cây/nhà…).
-func _can_build(c: Vector2i) -> bool:
-	if _build_mode == "" or not BUILD_INFO.has(_build_mode): return false
-	var info: Dictionary = BUILD_INFO[_build_mode]
+func _can_build(c: Vector2i, type := "") -> bool:
+	if type == "": type = _build_mode
+	if not BUILD_INFO.has(type): return false
+	var info: Dictionary = BUILD_INFO[type]
 	var foot: int = maxi(0, int((float(info["w"]) / PPU - 1.0) / 2.0))
 	var hrows: int = clampi(int(float(info["h"]) / PPU) - 1, 1, 3)
 	var lv: int = hmap.lvl(c)   # cao độ ô gốc — CẢ footprint phải cùng cao độ (đồng bằng HOẶC trọn trên cao nguyên)
@@ -1361,19 +1339,8 @@ func _update_build_x() -> void:
 
 # Đặt công trình tại ô (sau khi chọn vị trí hợp lệ) → trừ gỗ, tạo Building đang XÂY, giao nông dân tới xây.
 func _place_building_at(c: Vector2i) -> void:
-	var type := _build_mode
-	var info: Dictionary = BUILD_INFO[type]
-	if team_res[local_team]["Wood"] < int(info["cost"]):
-		_show_msg("Not enough Wood!"); _cancel_build(); return
-	team_res[local_team]["Wood"] -= int(info["cost"])
-	if _res_labels.has("Wood"): _res_labels["Wood"].text = str(team_res[local_team]["Wood"])
-	var b := make_building(type, c, local_team)
-	_world.add_child(b)
-	_setup_footprint(b, c, int(info["w"]), int(info["h"]))
-	# giao TẤT CẢ nông dân đang chọn đi xây (nhiều nông dân → nhanh hơn)
-	for u in _selected:
-		if is_instance_valid(u) and u.kind == "Pawn": u.command_build(b)
-	_cancel_build()
+	var err := _send({"type": "place", "building": _build_mode, "cell": c})
+	if err == "" or err == "Not enough Wood!": _cancel_build()
 
 # Chặn footprint nhà (rộng theo ảnh) + tính chỗ ĐỨNG xây (ô đi-được sát chân nhà).
 func _setup_footprint(b: Building, c: Vector2i, w: int, h: int) -> void:
@@ -1423,6 +1390,7 @@ func make_building(type: String, cell: Vector2i, tm: int, done := false) -> Buil
 	b.hmap = hmap; b.cell = cell; b.builder = self
 	b.setup_b(tex, off, type, float(info["hp"]), float(info["time"]), tm, type == "house", done)
 	b.add_to_group("occluder")
+	cmds.register(b)
 	return b
 
 func on_house_built(team: int) -> void:   # Building gọi khi xây xong nhà dân → +5 cap
@@ -1460,6 +1428,7 @@ func _place_castle_team(world: Node2D, team: int, cell: Vector2i) -> void:
 	b.hmap = hmap; b.cell = cell; b.builder = self
 	b.setup_b(tex, feet_offset(tex, 320, 256) + 0.5 * PPU, "castle", 1000.0, 1.0, team, true, true)
 	b.add_to_group("occluder"); b.add_to_group("castle")
+	cmds.register(b)
 	world.add_child(b)
 	_setup_footprint(b, cell, 320, 256)
 	_castle_placed = true
@@ -1867,7 +1836,8 @@ func build_map() -> void:
 	add_child(_gen)
 	_selected = []   # lính cũ đã bị free
 	_last_sel_f = null
-	_castle_placed = false; team_cap = [10, 10]   # castle (5) + 1 nhà dân (5)
+	_castle_placed = false; team_cap = [10, 10]
+	cmds.reset()   # castle (5) + 1 nhà dân (5)
 	_match_over = false; _match_t = 0.0; _ai_tgt = {}; _ai_pawn_tool = {}; _ai_chase_t = {}; _ai_nochase_until = {}; _ai_t = 0.0; _ai_train_t = 3.0; _ai_income_t = 10.0
 	if _lose_label != null: _lose_label.add_theme_color_override("font_color", Color.WHITE)
 	_build_mode = ""
@@ -2656,12 +2626,14 @@ func scatter_decorations(world: Node2D) -> void:
 
 func _tag_res(node: Node, tool: String) -> void:   # đánh dấu resource + công cụ để nông dân tới lấy
 	node.add_to_group("resource"); node.set_meta("tool", tool)
+	cmds.register(node)
 
 func _make_fighter(world: Node2D, team: int, color: String, type: String, cell: Vector2i) -> Fighter:
 	var f := Fighter.new()
 	f.position = Vector2(cell.x + 0.5, cell.y + 0.5) * PPU
 	f.builder = self            # để nông dân giao hàng cộng resource
 	world.add_child(f)
+	cmds.register(f)
 	f.setup(team, color, type, hmap)
 	f.manual = true   # XANH: người chơi ra lệnh; ĐỎ: AI ra lệnh (cùng API command_*)
 	f.ghost = (team == ai_team and type == "Pawn")   # nông dân AI đi XUYÊN qua nhà (đỡ kẹt)
