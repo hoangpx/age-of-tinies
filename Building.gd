@@ -10,6 +10,7 @@ var build_time := 20.0     # giây (1 nông dân); N nông dân → /N
 var _progress := 0.0       # giây-công đã xây
 var built := false
 var is_depot := false
+var demolished := false     # chủ nhà tự phá → không tính cho đối thủ
 var builder = null         # Builder ref (để +cap khi xong nhà dân)
 var hmap = null
 var cell := Vector2i.ZERO
@@ -38,7 +39,28 @@ func _shooter() -> bool: return built and (btype == "castle" or btype == "tower"
 func _shoot_dmg() -> float: return 4.0 if btype == "castle" else 3.0
 func _shoot_range() -> float: return 7.5 if btype == "castle" else 5.0
 
+# Máy khách: nhận trạng thái từ host.
+func apply_net(new_hp: float, is_done: bool, q: Array, pt: float, ptotal: float) -> void:
+	queue = q
+	prod_t = pt
+	prod_total = ptotal
+	var changed := absf(new_hp - hp) > 0.01 or is_done != built
+	if is_done and not built:
+		built = true
+		_spr.modulate.a = 1.0
+		remove_from_group("construction")
+		if is_depot or btype == "house": add_to_group("depot")
+		if builder != null:
+			if team == builder.local_team: builder.bake_light(global_position)
+			builder.play_sfx("build_done", global_position)
+	hp = new_hp
+	if not built: _spr.modulate.a = lerpf(0.4, 1.0, clampf(hp / max_hp, 0.0, 1.0))
+	if changed:
+		_update_bar()
+		_update_fires()
+
 func _process(delta: float) -> void:
+	if Commands.puppet: return
 	if _shooter():                           # castle / chòi canh tự bắn địch trong tầm
 		_tower_cd -= delta
 		if _tower_cd <= 0.0:
@@ -64,6 +86,7 @@ func _tower_target():
 
 # Bắn 1 mũi tên vòng cung → trúng thì gây dmg theo loại nhà.
 func _tower_shoot(target) -> void:
+	if builder != null and builder.net != null: builder.net.event(["arrow", builder.cmds.id_of(self), builder.cmds.id_of(target)])
 	var par := get_parent()
 	if par == null or not is_instance_valid(par): return
 	var arrow := Sprite2D.new()
@@ -171,6 +194,7 @@ func add_build(amount: float) -> void:
 		_update_bar()
 		if _progress >= build_time:
 			built = true; hp = max_hp; _spr.modulate.a = 1.0
+			if builder != null: builder.count(team, "built")
 			remove_from_group("construction")
 			_update_bar(); _update_fires()
 			if is_depot or btype == "house": add_to_group("depot")
@@ -184,6 +208,7 @@ func add_build(amount: float) -> void:
 		_update_bar(); _update_fires()
 
 func take_damage(d: float) -> void:
+	if Commands.puppet: return
 	hp -= d
 	_spr.modulate = Color(1, 0.5, 0.5)
 	var tw := create_tween(); tw.tween_property(_spr, "modulate", Color(1, 1, 1, _spr.modulate.a), 0.3)
@@ -226,6 +251,9 @@ func _add_fire(idx: int) -> void:
 	add_child(fx); _fires.append(fx)
 
 func _destroy() -> void:
+	if builder != null and not demolished:
+		builder.count(team, "blds_lost")
+		builder.count(1 - team, "razed")
 	var big: bool = btype == "castle" or btype == "barracks" or btype == "monk"
 	if builder != null and builder.has_method("play_sfx"): builder.play_sfx("explode", global_position)
 	_spawn_explosion(Vector2(0, -30))

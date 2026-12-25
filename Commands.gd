@@ -5,6 +5,7 @@ extends RefCounted
 # run() trả "" nếu làm được, ngược lại trả câu báo lỗi (có thể rỗng nghĩa: bỏ qua = "ignored").
 
 const IGNORED := "ignored"
+static var puppet := false   # true = máy KHÁCH: không tự tính trận, chỉ hiển thị theo host
 
 var game                    # Builder
 var _nodes := {}            # id -> Node (lính, nhà, resource)
@@ -20,6 +21,9 @@ func register(node: Node) -> int:
 	_nodes[id] = node
 	node.set_meta("net_id", id)
 	return id
+
+func set_next_id(id: int) -> void:   # máy khách tạo vật mới đúng id của host
+	_next_id = id
 
 func id_of(node) -> int:
 	return int(node.get_meta("net_id", 0)) if is_instance_valid(node) else 0
@@ -47,6 +51,7 @@ func run(team: int, cmd: Dictionary) -> String:
 		"train": return _train(team, cmd)
 		"cancel": return _cancel(team, cmd)
 		"destroy": return _destroy(team, cmd)
+		"zone": return _zone(team, cmd)
 	return IGNORED
 
 # Lính CÒN SỐNG của đúng phe (id lạ / lính địch bị bỏ qua).
@@ -73,6 +78,20 @@ func _move(team: int, cmd: Dictionary) -> String:
 	for i in range(units.size()):
 		var off: Vector2 = Vector2(i % cols - (cols - 1) * 0.5, i / cols - (rows - 1) * 0.5) * 0.9 * game.PPU
 		units[i].command_move(w + off)
+	return ""
+
+# Tấn công / phòng thủ một vùng: mỗi lính một chỗ đứng trong đội hình quanh tâm.
+func _zone(team: int, cmd: Dictionary) -> String:
+	var mode := str(cmd.get("mode", ""))
+	if not mode in ["attack", "defend"] or not cmd.get("pos") is Vector2: return IGNORED
+	var units := _units(team, cmd)
+	if units.is_empty(): return IGNORED
+	var w: Vector2 = cmd["pos"]
+	var cols: int = int(ceil(sqrt(float(units.size()))))
+	var rows: int = int(ceil(float(units.size()) / cols))
+	for i in range(units.size()):
+		var off: Vector2 = Vector2(i % cols - (cols - 1) * 0.5, i / cols - (rows - 1) * 0.5) * 0.9 * game.PPU
+		units[i].command_zone(mode, w, w + off.limit_length((Fighter.zone_radius(mode) - 1.0) * game.PPU) * Vector2(1.0, Fighter.ZONE_TILT))
 	return ""
 
 func _attack(team: int, cmd: Dictionary) -> String:
@@ -164,5 +183,6 @@ func _destroy(team: int, cmd: Dictionary) -> String:
 	if not b.is_built():
 		game.team_res[team]["Wood"] += int(game.BUILD_INFO[b.btype]["cost"])
 		game.refresh_res_hud()
+	b.demolished = true
 	b.take_damage(b.max_hp * 2.0)
 	return ""

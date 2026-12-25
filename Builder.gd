@@ -24,6 +24,22 @@ var _kd := FOG_DIM               # hệ số lớp MỜ (0 nếu tắt sương m
 var _fps_label: Label            # hiển thị FPS
 var _menu: Control               # bảng Debug (các toggle)
 const TEAM_COLOR := ["Blue", "Red"]
+var bots: Array = []             # AIPlayer đang điều khiển (rỗng = không có máy đánh)
+var spectator := false           # xem 2 máy đánh nhau
+var old_ai := false             # AI cũ (chỉ để so sức khi test)
+var stats: Array = []             # số liệu trận theo phe
+var profile := ""                 # hậu tố file lưu (--profile=x: chạy 2 cửa sổ trên 1 máy)
+var mode := ""                    # "ai" | "watch" | "online" | "" (đang ở sảnh)
+var _level := 1
+var _level_blue := 1
+var _reveal := false
+var online: Online
+var menu: Menu
+var select_bar: SelectBar
+var auto_bot := false             # --bot: tự tìm trận, tự bấm Accept, tự đánh
+var test_speed := 1.0             # --speed=N: tua nhanh khi test
+var net: NetSync = null           # null = chơi offline đấu AI
+var _winner := -1                 # phe thắng (-1 = chưa hết)
 var cmds := Commands.new()      # lớp lệnh (mọi thao tác người chơi)
 var local_team := 0              # phe của người ngồi ở máy này (0 = Xanh, 1 = Đỏ)
 var ai_team: int:
@@ -113,9 +129,11 @@ var _fpw := 1; var _fph := 1     # kích thước fog (điểm sub)
 var _fog_t := 0.0                # nhịp cập nhật fog
 var _cull_t := 0.0               # nhịp cull theo khung nhìn
 
-# ----- ĐIỀU KHIỂN CAMERA (pan/zoom 2 ngón) -----
+# ----- ĐIỀU KHIỂN CAMERA (1 ngón kéo map, 2 ngón zoom) -----
+const TAP_SLOP := 28.0            # ngón xê dịch quá mức này (px màn hình) → là KÉO, không phải chạm
 const VIEW_CELLS := 14.0         # số ô CAO nhìn thấy lúc đầu (view nhỏ → zoom vào)
-var _touches := {}               # index ngón -> vị trí (touch); ≥2 ngón = pan/zoom
+var _touches := {}               # index ngón -> vị trí (touch); ≥2 ngón = zoom
+var _touch_from := Vector2.ZERO  # điểm đặt ngón đầu tiên
 var _zoom_min := 0.15; var _zoom_max := 2.5
 var _pan_drag := false           # desktop: giữ chuột GIỮA kéo để pan
 var _pinch_dist := -1.0          # khoảng cách 2 ngón lần trước (pinch zoom)
@@ -145,6 +163,169 @@ func _ready() -> void:
 	_setup_sfx()
 	_build_ui()
 	build_map()
+	_start_lobby()
+
+# ---------- sảnh ----------
+func _start_lobby() -> void:
+	var quiet := false            # chạy test (-s): không tự mở sảnh
+	online = Online.new()
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--profile="): profile = "_" + arg.trim_prefix("--profile=").validate_filename()
+		elif arg.begins_with("--server="): online.url = arg.trim_prefix("--server=")
+		elif arg == "--bot": auto_bot = true
+		elif arg == "--no-lobby" or arg == "--promo": quiet = true
+		elif arg.begins_with("--speed="): test_speed = float(arg.trim_prefix("--speed="))
+	add_child(online)
+	online.setup(GAME_VERSION, profile)
+	menu = Menu.new()
+	add_child(menu)
+	menu.setup(self, online)
+	select_bar = SelectBar.new()
+	add_child(select_bar)
+	select_bar.setup(self)
+	online.message.connect(_on_lobby)
+	if quiet: return
+	online.open()
+	menu.show_main()
+
+func _on_lobby(m: Dictionary) -> void:
+	match str(m.get("t", "")):
+		"welcome":
+			if auto_bot: online.find_match()
+		"found":
+			if auto_bot: online.accept()
+		"start":
+			stop_net()
+			menu.close()
+			net = NetSync.new()
+			net.game = self
+			add_child(net)
+			net.begin(online, int(m["side"]))
+		"peer_left":
+			if is_online() and not _match_over:
+				_show_msg("Opponent left the match", 8.0)
+				finish_match(local_team)
+		"lost":
+			if is_online() and not _match_over:
+				_show_msg("Connection lost", 8.0)
+				finish_match(1 - local_team)
+		"rating":
+			if is_online() and not _match_over:   # server chốt trước khi gói cuối tới
+				finish_match(local_team if m["won"] else 1 - local_team)
+			History.set_score(profile, str(m["match"]), int(m["me"]["wins"]) - int(m["me"]["losses"]))
+			if menu.page == "result": menu.show_result(History.load_all(profile)[0])
+			if auto_bot:
+				print("BOT rating won=", m["won"], " wins=", int(m["me"]["wins"]), " losses=", int(m["me"]["losses"]))
+				if "--quit" in OS.get_cmdline_user_args():
+					await get_tree().create_timer(1.0, true, false, true).timeout
+					get_tree().quit()
+
+func back_to_lobby() -> void:
+	if is_online() and not _match_over:           # bỏ trận = thua
+		_record_match(false)
+		online.leave()
+	stop_net()
+	Engine.time_scale = 1.0
+	bots = []
+	spectator = false
+	mode = ""
+	build_map()
+	menu.show_main()
+
+func new_stats() -> Array:
+	var one := {"kills": 0, "deaths": 0, "razed": 0, "blds_lost": 0, "trained": 0, "built": 0, "wood": 0, "gold": 0, "meat": 0}
+	return [one.duplicate(), one.duplicate()]
+
+func count(team: int, key: String, n := 1) -> void:   # chỉ máy tính trận đếm
+	if not Commands.puppet and not _match_over: stats[team][key] += n
+
+func _record_match(won: bool) -> Dictionary:
+	var foe := "AI (%s)" % Menu.LEVELS[_level]
+	if mode == "online": foe = str(online.found.get("opponent", {}).get("name", "Player"))
+	var entry := {"id": online.match_id if mode == "online" else "", "date": Time.get_datetime_string_from_system(), "mode": mode,
+		"opponent": foe, "won": won, "time": _match_t, "me": stats[local_team].duplicate(), "foe": stats[1 - local_team].duplicate()}
+	History.add(profile, entry)
+	return entry
+
+# Trận kết thúc: lưu lịch sử, báo server, hiện bảng số liệu.
+func _after_match(winner: int) -> void:
+	if mode == "watch":
+		_lose_label.text = "%s WINS" % TEAM_COLOR[winner].to_upper()
+		return
+	if mode == "": return
+	var entry := _record_match(winner == local_team)
+	if mode == "online":
+		if net != null and net.is_host: net.send_final()   # máy khách nhận kết quả TRƯỚC khi server đóng trận
+		online.report(winner)
+	if auto_bot: print("BOT over team=", local_team, " winner=", winner, " t=", int(_match_t), " stats=", stats)
+	await get_tree().create_timer(2.5, true, false, true).timeout
+	if _match_over and menu.page == "": menu.show_result(History.load_all(profile)[0] if not History.load_all(profile).is_empty() else entry)
+
+func is_online() -> bool: return net != null and net.started
+
+# Trận trên máy này. mode "ai": mình (Xanh) đấu máy; "watch": 2 máy đấu nhau.
+func start_match(how: String, level := 1, reveal := false, blue := -1) -> void:
+	_level_blue = blue if blue >= 0 else level   # chỉ dùng khi xem 2 máy: mức của Xanh
+	stop_net()
+	mode = how
+	_level = level
+	_reveal = reveal
+	spectator = how == "watch"
+	local_team = 0
+	Commands.puppet = false
+	_close_overlays()
+	get_tree().paused = false
+	Engine.time_scale = 1.0
+	build_map()
+	bots = []
+	if spectator: _add_bot(0, _level_blue)
+	_add_bot(1, level)
+	set_reveal(reveal or spectator)
+
+func _add_bot(team: int, level: int) -> void:
+	var bot: RefCounted
+	if level >= 3: bot = load("res://AIInsane.gd").new()
+	elif level == 2: bot = load("res://AIHard.gd").new()
+	else: bot = AIPlayer.new()
+	bot.setup(self, team, level)
+	bots.append(bot)
+
+func set_reveal(on: bool) -> void:
+	_fog_dim_on = not on; _fog_black_on = not on
+	_on_fog_toggle()
+	if on: _show_all_units()
+
+func stop_net() -> void:
+	if net != null:
+		net.shutdown()
+		net.queue_free()
+		net = null
+	Commands.puppet = false
+
+# Cả 2 máy dựng CÙNG một map (cùng số thứ tự → cùng seed, cùng id).
+func start_online(map: int, team: int) -> void:
+	mode = "online"
+	bots = []
+	spectator = false
+	Engine.time_scale = test_speed
+	local_team = team
+	Commands.puppet = team != 0
+	_close_overlays()
+	get_tree().paused = false
+	_gen_count = map
+	build_map()
+	set_reveal(false)
+	if auto_bot:
+		var bot := AIPlayer.new()
+		bot.setup(self, team, AIPlayer.NORMAL)
+		bot.submit = send_command
+		bots = [bot]
+	_show_msg("You are %s" % TEAM_COLOR[team], 4.0)
+
+func finish_match(winner: int) -> void:
+	_winner = winner
+	_end_match(winner == local_team)
+	_after_match(winner)
 
 # Bus Music/SFX lấy từ default_bus_layout.tres (KHÔNG add_bus runtime — runtime add_bus PHÁ audio web!).
 func _setup_audio() -> void:
@@ -192,6 +373,8 @@ const SFX_VOL := {"meat": -14.0, "axe": -4.0, "pickaxe": -4.0, "hammer": -4.0}  
 
 # Phát 1 sfx (random biến thể). pos != null & NGOÀI màn hình → bỏ; cùng loại quá dồn → bỏ.
 func play_sfx(cat: String, pos = null, vol_db := 0.0) -> void:
+	if pos != null and net != null and net.is_host and not cat in NetSync.LOCAL_SFX:
+		net.event(["sfx", cat, pos])
 	var arr: Array = _sfx.get(cat, [])
 	if arr.is_empty(): return
 	if pos != null and _cam != null:                       # CHỈ kêu nếu vật đang TRÊN màn hình
@@ -255,33 +438,53 @@ func _set_zoom(z: float) -> void:
 	z = clampf(z, _zoom_min, _zoom_max)
 	_cam.zoom = Vector2(z, z)
 
-# Cảm ứng: 1 ngón TAP (nhả ra, ko kéo) = lệnh lính; ≥2 ngón = PAN (kéo) + ZOOM (chụm/xòe).
-# Lệnh chỉ phát khi NHẢ ngón cuối & cử chỉ ko hề có ngón thứ 2 & ko kéo → 2 tay zoom/pan KO bị hiểu là lệnh.
+# Cảm ứng: CHẠM (nhả ra, không kéo) = lệnh lính; VUỐT 1 ngón = kéo map; 2 ngón = chụm/xòe để zoom (kéo theo được).
+# Lệnh chỉ phát khi NHẢ ngón cuối & cử chỉ không hề kéo/không có ngón thứ 2 → kéo, zoom KHÔNG bị hiểu là lệnh.
 func _handle_touch(event: InputEvent) -> void:
 	_using_touch = true
+	if menu != null and menu.is_open():
+		_touches.clear(); _multi = false; _tap_moved = false
+		return
 	if event is InputEventScreenTouch:
 		if event.pressed:
+			if _touches.is_empty():
+				_touch_from = event.position
+				_multi = false; _tap_moved = false
 			_touches[event.index] = event.position
-			if _touches.size() >= 2: _multi = true     # đã có 2 ngón → cử chỉ này là pan/zoom
-		else:
+			if _touches.size() >= 2: _multi = true
+			if select_bar != null and select_bar.area_mode:
+				if _touches.size() == 1: select_bar.drag_start(event.position)
+				else: select_bar.drag_cancel()           # thêm ngón → đang zoom, không quét
+		elif _touches.has(event.index):
 			_touches.erase(event.index)
-			if _touches.size() < 2: _pinch_dist = -1.0
+			_pinch_dist = -1.0
 			if _touches.is_empty():                     # NHẢ ngón cuối → kết thúc cử chỉ
-				if not _multi and not _tap_moved:        # 1 ngón, ko kéo → TAP lệnh
+				if select_bar != null and select_bar.area_mode:
+					if not _multi: select_bar.drag_end()
+				elif not _multi and not _tap_moved:
 					_handle_tap(get_global_mouse_position(), false)
 				_multi = false; _tap_moved = false
 	elif event is InputEventScreenDrag:
+		if not _touches.has(event.index): return       # ngón bắt đầu trên nút bấm → bỏ qua
 		_touches[event.index] = event.position
-		if event.relative.length() > 12.0: _tap_moved = true   # kéo > ngưỡng → swipe, ko phải tap
 		if _touches.size() >= 2:
-			_multi = true
 			var ks := _touches.keys()
 			var a: Vector2 = _touches[ks[0]]; var b: Vector2 = _touches[ks[1]]
 			var d: float = a.distance_to(b)
 			if _pinch_dist > 0.0:
 				_set_zoom(_cam.zoom.x * (d / _pinch_dist))   # xòe ra → zoom in
 			_pinch_dist = d
-			_cam.position -= event.relative / _cam.zoom.x    # kéo map theo ngón
+			_cam.position -= event.relative / (_cam.zoom.x * _touches.size())   # kéo theo điểm giữa 2 ngón
+			return
+		if select_bar != null and select_bar.area_mode:
+			if not _multi: select_bar.drag_move(event.position)
+			return
+		var moved: Vector2 = event.relative
+		if not _tap_moved and not _multi:
+			if event.position.distance_to(_touch_from) <= TAP_SLOP: return
+			_tap_moved = true
+			moved = event.position - _touch_from         # bù đoạn đã đi trong lúc chờ
+		_cam.position -= moved / _cam.zoom.x
 
 # ===== SƯƠNG MÙ (fog of war) — phân giải sub + brush mép MỀM =====
 func _setup_fog(x0: int, y0: int, w: int, h: int) -> void:
@@ -481,6 +684,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		_ghost.position = Vector2(gc.x + 0.5, gc.y + 0.5) * PPU
 		_ghost.modulate = Color(0.4, 1.0, 0.4, 0.5) if _can_build(gc) else Color(1.0, 0.3, 0.3, 0.5)
 		return
+	if not _using_touch and select_bar != null and select_bar.area_mode:
+		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+			if event.pressed: select_bar.drag_start(event.position)
+			else: select_bar.drag_end()
+		elif event is InputEventMouseMotion: select_bar.drag_move(event.position)
+		return
 	# --- LỆNH LÍNH (chuột desktop): bỏ qua nếu đang dùng cảm ứng (cảm ứng xử ở lúc nhả ngón) ---
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		if _using_touch: return
@@ -488,13 +697,14 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # Xử 1 lần TAP/click tại điểm w (dùng chung cho chuột desktop & tap cảm ứng 1 ngón).
 func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
-	if _match_over: return                   # trận đã kết thúc → khóa thao tác
+	if _match_over or spectator or (menu != null and menu.is_open()): return                   # trận đã kết thúc → khóa thao tác
 	# ĐANG ĐẶT NHÀ → chạm chọn vị trí xây
 	if _build_mode != "":
 		var bc := hmap.cell_of(w)
 		if _can_build(bc): _place_building_at(bc)
 		else: _show_msg("Can't build here!")
 		return
+	if select_bar != null and select_bar.take_tap(w): return
 	var f := _fighter_at(w)
 	var enemy := _enemy_at(w)
 	var have: bool = not _selected.is_empty()
@@ -621,6 +831,12 @@ func _select_group(f: Fighter) -> void:
 		_selected = [f]; f.set_selected(true)
 	_update_build_panel()
 
+func _select_units(list: Array) -> void:
+	_clear_selection()
+	for u in list:
+		_selected.append(u); u.set_selected(true)
+	_update_build_panel()
+
 func _has_pawn_selected() -> bool:
 	for u in _selected:
 		if is_instance_valid(u) and u.kind == "Pawn": return true
@@ -628,6 +844,10 @@ func _has_pawn_selected() -> bool:
 
 # Gửi lệnh của người chơi ở máy này (sau này máy khách sẽ gửi qua mạng tại đây).
 func send_command(cmd: Dictionary) -> String:
+	if is_online() and not net.is_host:      # máy khách: gửi host, lỗi (nếu có) host báo lại
+		if _match_over: return Commands.IGNORED
+		net.send_cmd(cmd)
+		return ""
 	var err := cmds.run(local_team, cmd)
 	if err != "" and err != Commands.IGNORED: _show_msg(err)
 	return err
@@ -960,11 +1180,26 @@ func spawn_unit_front(b, kind: String) -> void:   # unit ĐI RA TỪ cửa nhà 
 	if not is_instance_valid(b): return
 	var cell := nearest_free(b.cell.x, b.cell.y + b.foot + 1)
 	var f := _make_fighter(_world, b.team, TEAM_COLOR[b.team], kind, cell)
+	count(b.team, "trained")
 	# sinh ra ở CHÂN nhà (cửa) rồi tự đi xuống ô trống → trông như bước ra khỏi nhà
 	f.position = b.global_position + Vector2(0, b.foot * PPU)
 	f.command_move(Vector2(cell.x + 0.5, cell.y + 0.5) * PPU)
 	play_sfx("spawn", f.position)
 	if b.team == local_team: _update_unit_hud()
+
+func spawn_resource(kind: String, c: Vector2i) -> void:
+	match kind:
+		"tree":
+			var tr := make_tree(c); _tag_res(tr, "Axe"); tr.add_to_group("clearable"); _world.add_child(tr)
+			hmap.walkable[c] = false
+		"gold":
+			var g := make_gold(c); _tag_res(g, "Pickaxe"); _world.add_child(g)
+			hmap.walkable[c] = false
+		"sheep":
+			var s := Sheep.new(); s.position = Vector2(c.x + 0.5, c.y + 0.5) * PPU; s.builder = self
+			_tag_res(s, "Knife"); s.add_to_group("clearable"); _world.add_child(s)
+			s.setup(_grass_set, SEED + c.x * 7 + c.y * 31 + _gen_count)
+	if net != null: net.event(["res", cmds._next_id - 1, kind, c])
 
 # Cạn resource → mọc lại 1 cái cùng loại ở ô cỏ trống NGẪU NHIÊN khác.
 func respawn_resource(kind: String) -> void:
@@ -974,17 +1209,7 @@ func respawn_resource(kind: String) -> void:
 	for _t in range(40):
 		var c: Vector2i = pool[rng.randi() % pool.size()]
 		if not hmap.walkable.get(c, false) or near_plateau(c) or _coastal(c): continue
-		match kind:
-			"tree":
-				var tr := make_tree(c); _tag_res(tr, "Axe"); tr.add_to_group("clearable"); _world.add_child(tr)
-				hmap.walkable[c] = false
-			"gold":
-				var g := make_gold(c); _tag_res(g, "Pickaxe"); _world.add_child(g)
-				hmap.walkable[c] = false
-			"sheep":
-				var s := Sheep.new(); s.position = Vector2(c.x + 0.5, c.y + 0.5) * PPU; s.builder = self
-				_tag_res(s, "Knife"); s.add_to_group("clearable"); _world.add_child(s)
-				s.setup(_grass_set, SEED + c.x * 7 + c.y * 31 + _gen_count)
+		spawn_resource(kind, c)
 		return
 
 # Bảng CÀI ĐẶT: nền SpecialPaper + thanh âm lượng Nhạc & Âm thanh.
@@ -1015,11 +1240,16 @@ func _build_settings(cl: CanvasLayer) -> void:
 	close.pressed.connect(_close_settings)
 	_settings_panel.add_child(close)
 	# Nút BẮT ĐẦU MÀN MỚI → ở TRÊN CÙNG
-	var ng := Button.new(); ng.text = "New Game"; ng.add_theme_font_size_override("font_size", 72)
-	ng.position = Vector2(w * 0.5 - 320, 72); ng.custom_minimum_size = Vector2(640, 192); ng.size = Vector2(640, 192)
+	var ng := Button.new(); ng.text = "New Game"; ng.add_theme_font_size_override("font_size", 64)
+	ng.position = Vector2(520, 72); ng.custom_minimum_size = Vector2(410, 192); ng.size = Vector2(410, 192)
 	ng.focus_mode = Control.FOCUS_NONE; _style_btn(ng)
 	ng.pressed.connect(_on_new_game)
 	_settings_panel.add_child(ng)
+	var res := Button.new(); res.text = "Resume"; res.add_theme_font_size_override("font_size", 64)
+	res.position = Vector2(80, 72); res.custom_minimum_size = Vector2(420, 192); res.size = Vector2(420, 192)
+	res.focus_mode = Control.FOCUS_NONE; _style_btn(res)
+	res.pressed.connect(func(): play_sfx("click"); _close_settings())
+	_settings_panel.add_child(res)
 	# 2 thanh âm lượng (gấp đôi)
 	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/Icon_12.png", 380.0, 128.0, linear_to_db(maxf(_music_vol, 0.0001)), _set_music_vol))
 	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/volume.png", 540.0, 192.0, linear_to_db(maxf(_sfx_vol, 0.0001)), _set_sfx_vol))
@@ -1159,13 +1389,17 @@ func _build_confirm(cl: CanvasLayer) -> void:
 	cl.add_child(_confirm_panel)
 
 func _on_new_game() -> void:
+	if is_online():
+		_show_msg("Not available in an online match")
+		return
 	if _confirm_panel != null: _confirm_panel.visible = true
 
 # Bấm "Yes" trong confirm → đóng HẾT menu (kể cả nền mờ) rồi dựng màn mới.
 func _start_new_game() -> void:
 	_close_overlays()
 	get_tree().paused = false
-	build_map()
+	if mode == "ai" or mode == "watch": start_match(mode, _level, _reveal, _level_blue)
+	else: build_map()
 
 # Mở settings → PAUSE toàn bộ game (ko bấm được gì khác). Đóng → chạy tiếp.
 func _on_settings() -> void:
@@ -1177,7 +1411,7 @@ func _on_settings() -> void:
 	if not show:
 		if _credits_panel != null: _credits_panel.visible = false
 		if _menu != null: _menu.visible = false
-	get_tree().paused = show
+	get_tree().paused = show and not is_online()   # online không được dừng trận
 
 # Ẩn TẤT CẢ lớp menu/overlay (settings, confirm, credits, debug, nền mờ).
 func _close_overlays() -> void:
@@ -1224,12 +1458,14 @@ func add_resource(type: String, n: int) -> void:   # nông dân giao hàng → +
 
 # Giao hàng theo ĐỘI: XANH (0) → kho người chơi + HUD + "+1" bay lên; ĐỎ (1) → kho AI.
 func deliver(team: int, type: String, n: int, pos: Vector2) -> void:
+	count(team, type.to_lower(), n)
 	if team == local_team:
 		add_resource(type, n)
 		float_gain(pos, type)
 		play_sfx("coin", pos)
 	else:
 		team_res[team][type] = team_res[team].get(type, 0) + n
+		if net != null: net.event(["gain", team, pos, type])
 
 const _RES_ICON := {
 	"Wood": "Pawn and Resources/Wood/Wood Resource/Wood Resource.png",
@@ -1239,6 +1475,7 @@ const _RES_ICON := {
 
 # Icon búa bay lên (khi xây/sửa) — giống hiệu ứng khai thác.
 func float_build_icon(p: Vector2) -> void:
+	if net != null: net.event(["build", p])
 	var s := Sprite2D.new()
 	s.texture = load(ART + "UI Elements/Icons/Icon_01.png")
 	s.scale = Vector2(0.7, 0.7); s.z_index = 950; s.position = p + Vector2(0, -30)
@@ -1553,22 +1790,22 @@ func _ai_tick(delta: float) -> void:
 			if now >= int(_ai_nochase_until.get(id, 0)):
 				near_e = _ai_nearest_enemy(s.position, 3.6, true)   # prefer pawn (dân sửa nhà quanh đó)
 			if near_e != null:
-				if cur == near_e and now - int(_ai_chase_t.get(id, now)) > 5000:
+				if typeof(cur) == TYPE_OBJECT and cur == near_e and now - int(_ai_chase_t.get(id, now)) > 5000:
 					want = pc; _ai_nochase_until[id] = now + 6000   # đuổi >5s ko kịp → bỏ, đánh nhà 6s
 				else:
 					want = near_e
-					if cur != near_e: _ai_chase_t[id] = now          # đổi mục tiêu → reset đồng hồ đuổi
+					if typeof(cur) != TYPE_OBJECT or cur != near_e: _ai_chase_t[id] = now          # đổi mục tiêu → reset đồng hồ đuổi
 			else:
 				want = pc
 		else:
 			want = _ai_nearest_enemy(rc.global_position, 7.0, true)   # địch mò tới căn cứ → phản công
 		if want != null:
-			if want != cur: s.command_attack(want); _ai_tgt[id] = want
+			if typeof(want) != typeof(cur) or want != cur: s.command_attack(want); _ai_tgt[id] = want
 		else:
 			# THỦ: ko có địch quanh căn cứ → thu quân về (ngừng đuổi), về tới nơi thì thả rảnh
-			if cur != null and cur != "rally":
+			if cur != null and typeof(cur) != TYPE_STRING:
 				s.command_move(rally); _ai_tgt[id] = "rally"
-			elif cur == "rally":
+			elif typeof(cur) == TYPE_STRING:
 				if not s.ai_busy(): _ai_tgt.erase(id)
 			elif s.position.distance_to(rc.global_position) > 8.0 * PPU and not s.ai_busy():
 				s.command_move(rally); _ai_tgt[id] = "rally"
@@ -1808,12 +2045,14 @@ func _process(delta: float) -> void:
 	if _msg_t > 0.0:
 		_msg_t -= delta
 		if _msg_t <= 0.0 and _msg_label != null: _msg_label.visible = false
-	if _castle_placed and not _match_over:
+	if _castle_placed and not _match_over and not Commands.puppet:
 		var blue = _castle_of(0); var red = _castle_of(1)
 		if blue == null or red == null:           # 1 castle nổ → kết thúc
-			_end_match(_castle_of(1 - local_team) == null)   # địch mất castle → mình THẮNG
-		else:
+			finish_match(0 if red == null else 1)
+		elif old_ai:
 			_ai_tick(delta)                       # AI quân đỏ suy nghĩ
+	if _castle_placed and not _match_over:
+		for bot in bots: bot.tick(delta)
 	_update_occluders(delta)   # cây/nhà che lính → mờ đi
 	if _fog == null or not is_instance_valid(_fog): return
 	_cull_t -= delta
@@ -1838,7 +2077,7 @@ func build_map() -> void:
 	_last_sel_f = null
 	_castle_placed = false; team_cap = [10, 10]
 	cmds.reset()   # castle (5) + 1 nhà dân (5)
-	_match_over = false; _match_t = 0.0; _ai_tgt = {}; _ai_pawn_tool = {}; _ai_chase_t = {}; _ai_nochase_until = {}; _ai_t = 0.0; _ai_train_t = 3.0; _ai_income_t = 10.0
+	stats = new_stats(); _match_over = false; _winner = -1; _match_t = 0.0; _ai_tgt = {}; _ai_pawn_tool = {}; _ai_chase_t = {}; _ai_nochase_until = {}; _ai_t = 0.0; _ai_train_t = 3.0; _ai_income_t = 10.0
 	if _lose_label != null: _lose_label.add_theme_color_override("font_color", Color.WHITE)
 	_build_mode = ""
 	if _ghost != null and is_instance_valid(_ghost): _ghost.queue_free()
@@ -2636,7 +2875,7 @@ func _make_fighter(world: Node2D, team: int, color: String, type: String, cell: 
 	cmds.register(f)
 	f.setup(team, color, type, hmap)
 	f.manual = true   # XANH: người chơi ra lệnh; ĐỎ: AI ra lệnh (cùng API command_*)
-	f.ghost = (team == ai_team and type == "Pawn")   # nông dân AI đi XUYÊN qua nhà (đỡ kẹt)
+	f.ghost = (old_ai and team == ai_team and type == "Pawn")   # nông dân AI đi XUYÊN qua nhà (đỡ kẹt)
 	return f
 
 func nearest_free(px: int, py: int) -> Vector2i:

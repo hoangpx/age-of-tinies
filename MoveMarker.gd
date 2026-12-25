@@ -2,8 +2,10 @@ class_name MoveMarker extends Node2D
 # Hiệu ứng "marker" vẽ bằng code. 3 kiểu:
 #   "move"   : vòng XANH loang + chevron chỉ xuống (đi thường)
 #   "attack" : vòng ĐỎ loang + chevron (đánh địch / nhà địch)
+#   "defend" : vòng XANH DA TRỜI (phòng thủ một vùng)
 #   "tool"   : vòng VÀNG loang + ICON công cụ (rìu/cuốc/búa/dao) rơi vào (nông dân lấy resource)
 const DUR := 0.55
+const FLAT := 0.5   # vòng tròn nằm bẹt trên mặt đất (2D nhìn nghiêng)
 var _t := 0.0
 var mode := "move"     # "move" | "attack" | "tool"
 var tool := ""         # khi mode=="tool": Axe | Pickaxe | Hammer | Knife
@@ -12,6 +14,7 @@ var _col := Color(0.45, 1.0, 0.55)
 func _ready() -> void:
 	if mode == "attack": _col = Color(1.0, 0.32, 0.30)
 	elif mode == "tool": _col = Color(1.0, 0.82, 0.30)
+	elif mode == "defend": _col = Color(0.35, 0.75, 1.0)
 
 func _process(delta: float) -> void:
 	_t += delta / DUR
@@ -24,14 +27,16 @@ func _draw() -> void:
 	var a: float = 1.0 - _t
 	# vòng tròn loang ra rồi mờ
 	var r: float = 10.0 + _t * 34.0
-	draw_arc(Vector2.ZERO, r, 0.0, TAU, 40, Color(_col.r, _col.g, _col.b, a * 0.9), 4.0, true)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2(1.0, FLAT))
+	draw_arc(Vector2.ZERO, r, 0.0, TAU, 40, Color(_col.r, _col.g, _col.b, a * 0.9), 5.0, true)
+	draw_set_transform(Vector2.ZERO)
 	var drop: float = -34.0 * (1.0 - _t)
 	if mode == "tool":
 		_draw_tool(Vector2(0.0, drop - 6.0), a)
 	else:
 		# chevron chỉ XUỐNG, rơi từ trên vào điểm
 		var tip := Vector2(0.0, drop)
-		var pts := PackedVector2Array([tip + Vector2(-13, -16), tip, tip + Vector2(13, -16)])
+		var pts := PackedVector2Array([tip + Vector2(-15, -10), tip, tip + Vector2(15, -10)])
 		draw_polyline(pts, Color(_col.r, _col.g, _col.b, a), 6.0, true)
 
 # Vẽ icon công cụ đơn giản, tâm icon ở `c`.

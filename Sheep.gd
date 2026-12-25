@@ -84,7 +84,17 @@ func hit(_tool: String) -> void:   # bị chém: STRETCH nhẹ quanh CHÂN (châ
 	var t2 := create_tween()
 	t2.tween_property(_spr, "modulate", Color.WHITE, 0.3)
 
+var _net_pos := Vector2.ZERO
+
+func apply_net(pos: Vector2, anim: String, flip: bool) -> void:
+	_net_pos = pos
+	_play(anim)
+	_spr.flip_h = flip
+
 func _process(delta: float) -> void:
+	if Commands.puppet:
+		if _net_pos != Vector2.ZERO: position = position.lerp(_net_pos, minf(delta * 15.0, 1.0))
+		return
 	_t -= delta
 	if _state == "move":
 		var to := _target - position

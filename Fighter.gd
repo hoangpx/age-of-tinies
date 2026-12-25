@@ -50,6 +50,7 @@ var _fx_cd := 0.0       # nhịp spawn hiệu ứng heal lên đồng đội
 
 # Hiệu ứng HEAL (Heal_Effect 11 frame) hiện lên người được hồi máu.
 func _spawn_heal_fx(target: Fighter) -> void:
+	if builder != null and builder.net != null: builder.net.event(["heal", builder.cmds.id_of(target)])
 	var tex: Texture2D = load(ART + "Units/Extra/Heal Effect/Heal_Effect.png")
 	var sf := SpriteFrames.new()
 	sf.add_animation("a"); sf.set_animation_speed("a", 18.0); sf.set_animation_loop("a", false)
@@ -64,6 +65,9 @@ func _spawn_heal_fx(target: Fighter) -> void:
 	fx.animation_finished.connect(func(): if is_instance_valid(fx): fx.queue_free())
 var _stuck := 0         # đếm frame ko nhúc nhích → bỏ lệnh, về idle
 var _sel_mat: ShaderMaterial   # material viền trắng khi được chọn
+var zone_mode := ""             # "attack" (quét địch trong vùng) | "defend" (giữ vùng, không rời)
+var zone_pos := Vector2.ZERO    # tâm vùng
+var _zone_home := Vector2.ZERO  # chỗ đứng của lính này khi vùng yên
 
 var _spr: AnimatedSprite2D
 var _bar_fill: ColorRect
@@ -73,6 +77,8 @@ var _path: Array = []
 var _repath := 0.0
 var _dead := false
 var _level := 0
+var _net_task: Array = ["idle", 0, ""]   # máy khách: việc đang làm do host gửi
+var _net_pos := Vector2.ZERO   # máy khách: vị trí host gửi (nội suy tới)
 
 func setup(_team: int, color: String, _kind: String, _hmap: TSHeight) -> void:
 	team = _team; kind = _kind; hmap = _hmap
@@ -162,7 +168,7 @@ func _build_bar() -> void:
 func is_dead() -> bool: return _dead
 
 func take_damage(d: float) -> void:
-	if _dead: return
+	if _dead or Commands.puppet: return
 	hp -= d
 	if _bar_fill: _bar_fill.size.x = 40.0 * clampf(hp / max_hp, 0, 1)
 	_spr.modulate = Color(1, 0.5, 0.5)
@@ -176,6 +182,9 @@ func heal(a: float) -> void:
 func _die() -> void:
 	_dead = true
 	remove_from_group("fighter")
+	if builder != null:
+		builder.count(team, "deaths")
+		builder.count(1 - team, "kills")
 	if builder != null: builder.play_sfx("death", position)
 	_spawn_death_fx()
 	queue_free()
@@ -198,14 +207,73 @@ func _spawn_death_fx() -> void:
 
 # ---------- điều khiển tay (player) ----------
 func command_move(p: Vector2) -> void:   # ra lệnh đi tới điểm p (world)
+	zone_mode = ""
 	_ungarrison()
 	_cmd_target = _walkable_center(p)     # về TÂM ô đi-được gần nhất → dừng GIỮA ô (thân ko lòi ra mép)
 	_gather_tool = ""; _gather_node = null; _attack_target = null; _build_node = null
 	_path.clear(); _repath = 0.0; _pf_stuck = 0.0; _idle_block_t = 0.0
 
+static func zone_radius(_mode: String) -> float:   # bán kính vùng (ô)
+	return 2.5   # hai vùng bằng nhau
+
+const ZONE_TILT := 0.65   # mặt đất nhìn nghiêng: vùng là khung chữ nhật, dọc ngắn hơn ngang
+
+static func zone_has(mode: String, center: Vector2, p: Vector2) -> bool:
+	var d := ((p - center) / Vector2(1.0, ZONE_TILT)).abs()
+	return maxf(d.x, d.y) <= zone_radius(mode) * CELL
+
+func command_zone(mode: String, center: Vector2, home: Vector2) -> void:
+	_ungarrison()
+	zone_mode = mode; zone_pos = center; _zone_home = _walkable_center(home)
+	_cmd_target = null; _gather_tool = ""; _gather_node = null; _attack_target = null; _build_node = null
+	_carry = false; _path.clear(); _repath = 0.0; _pf_stuck = 0.0; _idle_block_t = 0.0
+
+# Địch gần mình nhất NẰM TRONG vùng (lính trước; vùng tấn công đánh cả nhà địch).
+func _zone_foe():
+	var best = null; var bd := INF
+	for e in get_tree().get_nodes_in_group("fighter"):
+		if e.team == team or e.is_dead() or not zone_has(zone_mode, zone_pos, e.position): continue
+		var d: float = position.distance_squared_to(e.position)
+		if d < bd: bd = d; best = e
+	if best != null or zone_mode != "attack": return best
+	for b in get_tree().get_nodes_in_group("building"):
+		if b.team == team or b.is_dead() or not zone_has(zone_mode, zone_pos, b.position): continue
+		var d: float = position.distance_squared_to(b.position)
+		if d < bd: bd = d; best = b
+	return best
+
+func _zone(delta: float) -> void:
+	z_index = 0
+	if kind == "Monk":
+		var hurt := _enemy_cache_hurt()
+		if hurt != null and zone_has(zone_mode, zone_pos, hurt.position):
+			if position.distance_to(hurt.position) <= HEAL_RANGE * CELL:
+				_spr.flip_h = hurt.position.x < position.x
+				_set_anim("attack"); hurt.heal(delta * 6.0)
+				if _fx_cd <= 0.0: _fx_cd = 0.55; _spawn_heal_fx(hurt)
+			else:
+				_move_toward(hurt.position, delta)
+			return
+	elif dmg > 0:
+		var foe = _zone_foe()
+		if foe != null:
+			_fight(foe, delta)
+			return
+		# cung đang thủ: địch ngoài vùng nhưng trong tầm thì đứng tại chỗ bắn, không đuổi
+		if zone_mode == "defend" and kind == "Archer":
+			var near := _enemy_cache()
+			if near != null and position.distance_to(near.position) <= eff_range() * CELL:
+				_spr.flip_h = near.position.x < position.x
+				_attack(near)
+				return
+	if position.distance_to(_zone_home) > 0.5 * CELL:
+		_move_toward(_zone_home, delta)
+	else:
+		_set_anim("idle")
+
 # AI hỏi: lính này có đang BẬN (khai thác/vác/đánh/xây/đi) ko? rảnh → giao việc mới.
 func ai_busy() -> bool:
-	return _gather_tool != "" or _carry or _attack_target != null or _build_node != null or _cmd_target != null
+	return zone_mode != "" or _gather_tool != "" or _carry or _attack_target != null or _build_node != null or _cmd_target != null
 
 func ai_build_target():   # công trình lính này đang xây (null nếu ko) — cho AI đếm thợ
 	return _build_node
@@ -215,6 +283,7 @@ func ai_carrying() -> bool: return _carry              # đang vác resource v�
 
 # Trèo lên CHÒI CANH (chỉ archer): tới chòi rồi đứng trên đỉnh = cao nguyên, tự bắn.
 func command_garrison(tower, slot_pos: Vector2) -> void:
+	zone_mode = ""
 	_garr_tower = tower; _garr_pos = slot_pos; garrisoned = false
 	_attack_target = null; _gather_tool = ""; _gather_node = null; _build_node = null
 	_cmd_target = null; _carry = false; _path.clear(); _repath = 0.0; _pf_stuck = 0.0; _idle_block_t = 0.0
@@ -224,6 +293,7 @@ func _ungarrison() -> void:
 		_garr_tower = null; garrisoned = false; z_index = 0; _level = hmap.lvl_at(position)
 
 func command_attack(target) -> void:   # ra lệnh ĐÁNH 1 con địch/nhà cụ thể (đuổi tới đánh)
+	zone_mode = ""
 	_ungarrison()
 	_attack_target = target
 	_cmd_target = null; _gather_tool = ""; _gather_node = null; _build_node = null
@@ -250,6 +320,7 @@ func _walkable_center(p: Vector2) -> Vector2:
 	return pos
 
 func command_gather(node: Node2D) -> void:   # đi lấy resource: đổi anim theo công cụ + rung/chớp node
+	zone_mode = ""
 	_ungarrison()
 	_attack_target = null
 	_gather_node = node
@@ -282,6 +353,7 @@ func _retarget_resource() -> bool:
 	return true
 
 func command_build(b) -> void:   # đi XÂY công trình b (gõ búa)
+	zone_mode = ""
 	_ungarrison()
 	_build_node = b
 	_build_stand = b.build_stand(position)   # chọn BÊN gần nông dân (ko phải lúc nào cũng bên phải)
@@ -396,6 +468,7 @@ func _manual(delta: float) -> void:
 			if _hit_cd <= 0.0:
 				_hit_cd = 0.6
 				if _gather_node.has_method("hit"): _gather_node.hit(_gather_tool)
+				if builder != null and builder.net != null: builder.net.event(["hit", builder.cmds.id_of(_gather_node), _gather_tool])
 				if builder != null:
 					var gs := {"Axe": "axe", "Pickaxe": "pickaxe", "Knife": "meat"}.get(_gather_tool, "axe")
 					builder.play_sfx(gs, position)
@@ -416,6 +489,8 @@ func _manual(delta: float) -> void:
 			if _stuck > 40: _gather_tool = ""; _gather_node = null; _set_anim("idle")  # kẹt lâu → bỏ
 		else: _stuck = 0
 		return
+	if zone_mode != "":
+		_zone(delta); return
 	# ===== ĐÁNH ĐỊCH ĐƯỢC CHỈ ĐỊNH: đuổi tới đánh tới khi nó chết =====
 	if _attack_target != null:
 		if not is_instance_valid(_attack_target) or _attack_target.is_dead():
@@ -506,8 +581,39 @@ func _apply_sep(delta: float) -> void:
 	_sep_vec = _sep_vec.lerp(Vector2.ZERO, minf(delta * 8.0, 1.0))   # tiêu dần (tick sau tính lại)
 
 # ---------- tick ----------
+# Việc đang làm: [loại, id mục tiêu, công cụ]
+func task() -> Array:
+	if Commands.puppet: return _net_task
+	if _garr_tower != null: return ["garrison", _id_of(_garr_tower), ""]
+	if _build_node != null: return ["build", _id_of(_build_node), ""]
+	if _gather_tool != "": return ["gather", _id_of(_gather_node), _gather_tool]
+	if zone_mode != "": return [zone_mode + "_zone", 0, "", zone_pos]
+	if _attack_target != null: return ["attack", _id_of(_attack_target), ""]
+	if _cmd_target != null: return ["move", 0, ""]
+	return ["idle", 0, ""]
+
+func _id_of(n) -> int:
+	return builder.cmds.id_of(n) if builder != null and is_instance_valid(n) else 0
+
+# Máy khách: nhận trạng thái từ host.
+func apply_net(pos: Vector2, new_hp: float, anim: String, flip: bool, z: int, bob: float) -> void:
+	_net_pos = pos
+	if new_hp < hp - 0.5: _spr.modulate = Color(1, 0.5, 0.5)
+	hp = new_hp
+	_bar_fill.size.x = 40.0 * clampf(hp / max_hp, 0, 1)
+	_spr.flip_h = flip
+	_spr.position.y = bob
+	z_index = z
+	if _spr.animation != anim:
+		_spr.animation = anim
+		_spr.play()
+
 func _process(delta: float) -> void:
 	if _dead: return
+	if Commands.puppet:
+		position = position.lerp(_net_pos, minf(delta * 15.0, 1.0))
+		_spr.modulate = _spr.modulate.lerp(Color.WHITE, minf(delta * 8.0, 1.0))
+		return
 	if _idle_block_t > 0.0: _idle_block_t -= delta   # đếm lùi "nghỉ do bị vây" (luôn hồi, kể cả ko gọi _move_toward)
 	if _spr != null and _spr.position.y != 0.0:   # hạ "nẩy dốc" về 0 khi ko đi trên dốc
 		_spr.position.y = move_toward(_spr.position.y, 0.0, delta * 90.0)
@@ -618,6 +724,7 @@ func _attack(target) -> void:   # target: Fighter HOẶC Building (đều có ta
 			builder.play_sfx(snd, position)
 
 func _shoot(target) -> void:   # target: Fighter HOẶC Building
+	if builder != null and builder.net != null: builder.net.event(["arrow", builder.cmds.id_of(self), builder.cmds.id_of(target)])
 	var arrow := Sprite2D.new()
 	arrow.texture = load(ART + "Units/Extra/Arrow/Arrow.png")
 	arrow.z_index = 500                       # bay trên mọi thứ
