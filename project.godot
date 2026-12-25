@@ -14,6 +14,7 @@ config/name="Age of Tinies"
 run/main_scene="res://Main.tscn"
 config/features=PackedStringArray("4.6", "GL Compatibility")
 boot_splash/bg_color=Color(0.16, 0.44, 0.62, 1)
+boot_splash/stretch_mode=4
 boot_splash/image="res://splash.png"
 config/icon="res://icon_512.png"
 config/version="1.0"

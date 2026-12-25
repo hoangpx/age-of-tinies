@@ -24,8 +24,9 @@ var _accept_label: Label
 var _accept_btn: Button
 var _accept_t := 0.0
 var _queue_t := 0.0
-var _hud: HBoxContainer           # nút trong trận: Menu, tốc độ xem
-var _watch_info: Label
+var _hud: Control                 # icon trong trận: tua nhanh (khi xem 2 máy)
+var _watch_info: Control          # bảng tài nguyên 2 máy (khi xem)
+var _watch_vals: Array = []       # [phe] -> {khóa: Label}
 var _speed_btn: Button
 
 static func rank_name(score: int) -> String:
@@ -58,19 +59,20 @@ func setup(g, o: Online) -> void:
 	_box.custom_minimum_size = Vector2(1100, 0)
 	center.add_child(_box)
 
-	_hud = HBoxContainer.new()
-	_hud.position = Vector2(30, 170)
-	_hud.add_theme_constant_override("separation", 16)
+	_hud = Control.new()
+	_hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_hud)
-	_hud.add_child(_button("Menu", _on_menu_pressed, 44, Vector2(220, 80)))
-	_speed_btn = _button("Speed x1", _cycle_speed, 44, Vector2(280, 80))
+	# cùng hàng với bánh răng + đồng hồ
+	_speed_btn = Button.new()
+	_speed_btn.flat = true
+	_speed_btn.focus_mode = Control.FOCUS_NONE
+	_speed_btn.icon = _forward_icon()
+	_speed_btn.position = Vector2(320, 33)
+	_speed_btn.size = Vector2(110, 110)
+	_speed_btn.add_theme_font_size_override("font_size", 52)
+	_speed_btn.pressed.connect(func(): game.play_sfx("click"); _cycle_speed())
 	_hud.add_child(_speed_btn)
-	_watch_info = _label("", 40)
-	_watch_info.position = Vector2(30, 270)
-	_watch_info.add_theme_color_override("font_outline_color", Color.BLACK)
-	_watch_info.add_theme_constant_override("outline_size", 10)
-	_watch_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_root.add_child(_watch_info)
+	_build_watch_bar()
 
 	_accept = Control.new()
 	_accept.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -113,6 +115,68 @@ void fragment() {
 	online.changed.connect(_refresh)
 	online.message.connect(_on_message)
 	close()
+
+# Bảng khi xem 2 máy: mỗi phe một hàng icon + số, nằm giữa phía trên.
+const WATCH_ICONS := {
+	"Wood": "Pawn and Resources/Wood/Wood Resource/Wood Resource.png",
+	"Gold": "UI Elements/Icons/Icon_03.png",
+	"Meat": "Pawn and Resources/Meat/Meat Resource/Meat Resource.png",
+	"pop": "UI Elements/Human Avatars/Avatars_05.png",
+	"kills": "UI Elements/Icons/Icon_05.png",
+}
+
+func _build_watch_bar() -> void:
+	var holder := CenterContainer.new()
+	holder.position = Vector2(0, 16)
+	holder.size = Vector2(game.get_viewport().get_visible_rect().size.x, 180)
+	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(holder)
+	var grid := GridContainer.new()
+	grid.columns = 1 + WATCH_ICONS.size()
+	grid.add_theme_constant_override("h_separation", 44)
+	grid.add_theme_constant_override("v_separation", 8)
+	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	holder.add_child(grid)
+	for t in 2:
+		var name := _outlined("", Color(0.55, 0.8, 1.0) if t == 0 else Color(1.0, 0.55, 0.5))
+		name.custom_minimum_size = Vector2(340, 0)
+		grid.add_child(name)
+		var vals := {"name": name}
+		for key in WATCH_ICONS:
+			var cell := HBoxContainer.new()
+			cell.custom_minimum_size = Vector2(190, 0)
+			cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var icon := TextureRect.new()
+			icon.texture = load(game.ART + WATCH_ICONS[key])
+			icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+			icon.custom_minimum_size = Vector2(80, 80)
+			cell.add_child(icon)
+			vals[key] = _outlined("", Color.WHITE)
+			cell.add_child(vals[key])
+			grid.add_child(cell)
+		_watch_vals.append(vals)
+	_watch_info = holder
+
+func _outlined(t: String, color: Color) -> Label:
+	var l := _label(t, 48, color)
+	l.add_theme_color_override("font_outline_color", Color.BLACK)
+	l.add_theme_constant_override("outline_size", 10)
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	return l
+
+func _update_watch_bar() -> void:
+	var pop := [0, 0]
+	for f in game.get_tree().get_nodes_in_group("fighter"):
+		if not f.is_dead(): pop[f.team] += 1
+	for t in 2:
+		var r: Dictionary = game.team_res[t]
+		var v: Dictionary = _watch_vals[t]
+		v["name"].text = "%s (%s)" % [game.TEAM_COLOR[t], LEVELS[game._level_blue if t == 0 else game._level]]
+		for key in ["Wood", "Gold", "Meat"]: v[key].text = str(r[key])
+		v["pop"].text = "%d/%d" % [pop[t], game.team_cap[t]]
+		v["kills"].text = str(int(game.stats[t]["kills"]))
 
 # ---------- khung ----------
 func _label(t: String, size: int, color := Color.WHITE) -> Label:
@@ -307,21 +371,32 @@ func _stay() -> void:
 	get_tree().paused = false
 	close()
 
+# Icon "tua nhanh" (hai tam giác), viền tối cho hợp bộ icon.
+func _forward_icon() -> ImageTexture:
+	var img := Image.create(104, 80, false, Image.FORMAT_RGBA8)
+	for y in range(80):
+		for x in range(104):
+			var best := -999.0      # độ sâu bên trong tam giác (px)
+			for left in [6.0, 52.0]:
+				var dx: float = x - left
+				var inside: float = minf(dx, (46.0 - dx) * 0.62 - absf(y - 40.0) * 0.78)
+				best = maxf(best, inside)
+			if best >= 5.0: img.set_pixel(x, y, Color(0.96, 0.91, 0.76))
+			elif best >= -1.0: img.set_pixel(x, y, Color(0.12, 0.14, 0.22))
+	return ImageTexture.create_from_image(img)
+
 func _cycle_speed() -> void:
 	Engine.time_scale = {1.0: 2.0, 2.0: 4.0, 4.0: 1.0}.get(Engine.time_scale, 1.0)
 
 func _process(delta: float) -> void:
 	var real := delta / maxf(Engine.time_scale, 0.001)
-	_hud.visible = page == ""
+	var bare: bool = page == "" and not (game._settings_panel != null and game._settings_panel.visible)
+	_hud.visible = bare
 	_speed_btn.visible = game.spectator
-	_speed_btn.text = "Speed x%d" % int(Engine.time_scale)
-	_watch_info.visible = game.spectator and page == ""
-	if _watch_info.visible:
-		var lines: Array = []
-		for t in 2:
-			var r: Dictionary = game.team_res[t]
-			lines.append("%s (%s)   wood %d  gold %d  meat %d   kills %d" % [game.TEAM_COLOR[t], LEVELS[game._level_blue if t == 0 else game._level], r["Wood"], r["Gold"], r["Meat"], game.stats[t]["kills"]])
-		_watch_info.text = "\n".join(lines)
+	_speed_btn.text = "x%d" % int(Engine.time_scale) if Engine.time_scale > 1.0 else ""
+	_watch_info.visible = game.spectator and bare
+	if _watch_info.visible: _update_watch_bar()
+	for c in game._top_hud: c.visible = not game.spectator
 	if _accept.visible:
 		_accept_t -= real
 		if _accept_t <= 0.0: _accept.visible = false

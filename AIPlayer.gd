@@ -8,6 +8,7 @@ extends RefCounted
 enum { EASY, NORMAL, HARD }
 
 var game                       # Builder
+var vis                        # tầm nhìn (sương mù)
 var team := 1
 var level := NORMAL
 var submit: Callable           # func(cmd) — mặc định chạy thẳng vào Commands
@@ -39,11 +40,19 @@ func tick(delta: float) -> void:
 	_t = step
 	var s := _sense()
 	if s.castle == null: return
+	_scout(s)
 	_economy(s)
 	_military(s)
 
+# dò đường: cần biết loại tài nguyên nào đã thấy
+func _scout(s: Dictionary) -> void:
+	s["res"] = game.get_tree().get_nodes_in_group("resource").filter(func(r): return not r.is_queued_for_deletion() and vis.knows_resource(r))
+	vis.scout(s, submit)
+
 # ---------- nhìn tình hình ----------
 func _sense() -> Dictionary:
+	if vis == null: vis = load("res://AIVision.gd").new(game, team)
+	vis.update()
 	var s := {"castle": null, "foe_castle": null, "pawns": [], "army": [], "foes": [], "foe_army": [], "foe_pawns": [],
 		"built": {}, "sites": [], "mine": [], "foe_blds": [], "queued": 0, "queued_kind": {}}
 	for f in game.get_tree().get_nodes_in_group("fighter"):
@@ -51,16 +60,16 @@ func _sense() -> Dictionary:
 		if f.team == team:
 			if f.kind == "Pawn": s.pawns.append(f)
 			else: s.army.append(f)
-		else:
+		elif vis.lit(f.position):
+			vis.note_enemy(f)
 			s.foes.append(f)
 			if f.kind == "Pawn": s.foe_pawns.append(f)
 			else: s.foe_army.append(f)
+	for b in vis.enemy_buildings():
+		s.foe_blds.append(b)
+		if b.btype == "castle": s.foe_castle = b
 	for b in game.get_tree().get_nodes_in_group("building"):
-		if b.is_queued_for_deletion(): continue
-		if b.team != team:
-			s.foe_blds.append(b)
-			if b.btype == "castle": s.foe_castle = b
-			continue
+		if b.is_queued_for_deletion() or b.team != team: continue
 		s.mine.append(b)
 		if b.btype == "castle": s.castle = b
 		if b.built:
@@ -156,7 +165,7 @@ func _count_sites(s: Dictionary, type: String) -> int:
 func _build(s: Dictionary, type: String) -> void:
 	if game._match_t < _spots_bad.get(type, 0.0): return
 	var c: Vector2i = s.castle.cell
-	var front := 1 if s.foe_castle == null or s.foe_castle.cell.x > c.x else -1
+	var front := 1 if (s.foe_castle.cell.x if s.foe_castle != null else -c.x) > c.x else -1
 	var best = null; var bd := INF
 	for dy in range(-8, 15):
 		for dx in range(-13, 14):
@@ -240,7 +249,7 @@ func _workers(s: Dictionary, want: String) -> void:
 func _gather(s: Dictionary, p, tool: String) -> bool:
 	var best = null; var bd := INF
 	for r in game.get_tree().get_nodes_in_group("resource"):
-		if r.is_queued_for_deletion() or str(r.get_meta("tool", "")) != tool: continue
+		if r.is_queued_for_deletion() or str(r.get_meta("tool", "")) != tool or not vis.knows_resource(r): continue
 		var pos: Vector2 = r.global_position
 		# gần nhà chứa thì đi vác ngắn; tránh chỗ sát nhà địch
 		var d: float = pos.distance_to(s.castle.position) + pos.distance_to(p.position) * 0.4 + rng.randf() * 96.0
@@ -333,7 +342,7 @@ func _train_army(s: Dictionary) -> void:
 
 func _military(s: Dictionary) -> void:
 	var home: Vector2 = s.castle.position
-	var front := 1.0 if s.foe_castle == null or s.foe_castle.position.x > home.x else -1.0
+	var front := 1.0 if (s.foe_castle.position.x if s.foe_castle != null else -home.x) > home.x else -1.0
 	var rally: Vector2 = home + Vector2(front * 7.0, 3.0) * PPU
 	var army: Array = s.army.duplicate()
 

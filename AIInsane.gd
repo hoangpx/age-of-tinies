@@ -4,6 +4,7 @@ extends RefCounted
 # Chỉ dùng LỆNH như người chơi. Số đo và thử nghiệm: arena/notes_I.md
 
 var game
+var vis                        # tầm nhìn (sương mù)
 var team := 1
 var level := 2
 var submit: Callable
@@ -111,6 +112,7 @@ func tick(delta: float) -> void:
 		var p = game.cmds.node_of(id)
 		if p == null or p.is_dead(): _militia.erase(id)
 		else: s.pawns.erase(p); s.militia.append(p)
+	vis.scout(s, submit)
 	if game._match_t >= _eco_at:
 		_eco_at = game._match_t + 0.4
 		_economy(s)
@@ -128,6 +130,8 @@ func _contact(s: Dictionary) -> bool:
 
 # ---------- nhìn tình hình ----------
 func _sense() -> Dictionary:
+	if vis == null: vis = load("res://AIVision.gd").new(game, team)
+	vis.update()
 	var s := {"castle": null, "foe_castle": null, "pawns": [], "army": [], "militia": [], "foes": [], "foe_army": [], "foe_pawns": [],
 		"built": {}, "sites": [], "mine": [], "foe_blds": [], "queued": 0, "queued_kind": {}, "res": [], "depots": []}
 	for f in game.get_tree().get_nodes_in_group("fighter"):
@@ -135,16 +139,16 @@ func _sense() -> Dictionary:
 		if f.team == team:
 			if f.kind == "Pawn": s.pawns.append(f)
 			else: s.army.append(f)
-		else:
+		elif vis.lit(f.position):
+			vis.note_enemy(f)
 			s.foes.append(f)
 			if f.kind == "Pawn": s.foe_pawns.append(f)
 			else: s.foe_army.append(f)
+	for b in vis.enemy_buildings():
+		s.foe_blds.append(b)
+		if b.btype == "castle": s.foe_castle = b
 	for b in game.get_tree().get_nodes_in_group("building"):
-		if b.is_queued_for_deletion(): continue
-		if b.team != team:
-			s.foe_blds.append(b)
-			if b.btype == "castle": s.foe_castle = b
-			continue
+		if b.is_queued_for_deletion() or b.team != team: continue
 		s.mine.append(b)
 		if b.btype == "castle": s.castle = b
 		if b.built:
@@ -157,7 +161,7 @@ func _sense() -> Dictionary:
 		else:
 			s.sites.append(b)
 	for r in game.get_tree().get_nodes_in_group("resource"):
-		if not r.is_queued_for_deletion(): s.res.append(r)
+		if not r.is_queued_for_deletion() and vis.knows_resource(r): s.res.append(r)
 	return s
 
 func _count(s: Dictionary, type: String) -> int:
@@ -398,8 +402,8 @@ func _near_depot(s: Dictionary, pos: Vector2) -> float:
 	return d / PPU
 
 func _enemy_side(s: Dictionary, p: Vector2) -> bool:
-	if s.foe_castle == null: return false
-	return p.distance_to(s.castle.position) > p.distance_to(s.foe_castle.position) * 0.9
+	var foe: Vector2 = s.foe_castle.position if s.foe_castle != null else vis.guess(s.castle.position)
+	return p.distance_to(s.castle.position) > p.distance_to(foe) * 0.9
 
 func _spot_ok(s: Dictionary, cc: Vector2i, type: String) -> bool:
 	if not game._can_build(cc, type): return false
@@ -500,7 +504,7 @@ func _depot_spot(s: Dictionary):
 func _build(s: Dictionary, type: String) -> void:
 	if game._match_t < _spots_bad.get(type, 0.0): return
 	var c: Vector2i = s.castle.cell
-	var front := 1 if s.foe_castle == null or s.foe_castle.cell.x > c.x else -1
+	var front := 1 if (s.foe_castle.cell.x if s.foe_castle != null else -c.x) > c.x else -1
 	var best = null
 	if type == "house": best = _house_spot(s) if P.boom else _depot_spot(s)
 	if best != null and not _spot_ok(s, best, type): best = null
@@ -751,7 +755,7 @@ func _military(s: Dictionary) -> void:
 	var home: Vector2 = s.castle.position
 	game_home = home
 	foe_fighters = s.foe_army
-	var front := 1.0 if s.foe_castle == null or s.foe_castle.position.x > home.x else -1.0
+	var front := 1.0 if (s.foe_castle.position.x if s.foe_castle != null else -home.x) > home.x else -1.0
 	var rally: Vector2 = home + Vector2(front * 6.0, 3.0) * PPU
 	var monks: Array = []
 	var army: Array = []
@@ -795,7 +799,7 @@ func _military(s: Dictionary) -> void:
 		return
 
 	var mine := _power(army) + _power(monks)
-	var theirs := _power(s.foe_army)
+	var theirs := maxf(_power(s.foe_army), vis.known_power(POWER))
 	for b in s.foe_blds:
 		if b.built and b.btype == "tower": theirs += 2.0
 	var full: bool = game.team_cap[team] >= 45 and s.pawns.size() + s.army.size() >= game.team_cap[team] - 2

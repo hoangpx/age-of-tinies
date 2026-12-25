@@ -15,7 +15,7 @@ var _last_sel_ms := 0            # thời điểm click lính lần trước (ph
 var _last_sel_f: Fighter = null  # lính click lần trước
 var _dn: DebugNumbers            # overlay số tile (ẩn/hiện bằng nút Debug)
 var _show_debug := false         # số tile (trong menu Debug)
-var _show_fps := true            # FPS label (mặc định BẬT)
+var _show_fps := false           # FPS label (mặc định TẮT, bật trong Settings)
 var _fog_dim_on := true          # SƯƠNG MÙ — BẬT mặc định (đế chế)
 var _fog_black_on := true        # BÓNG ĐEN — BẬT mặc định
 var _foam_on := true             # bật/tắt SÓNG/foam (để soi FPS)
@@ -47,6 +47,7 @@ var ai_team: int:
 var team_res: Array = [{"Wood": 0, "Gold": 0, "Meat": 0}, {"Wood": 0, "Gold": 0, "Meat": 0}]   # kho resource theo phe
 var _res_labels := {}            # "Wood"/"Gold"/"Meat" -> Label trên HUD
 var team_cap: Array = [10, 10]     # sức chứa unit theo phe (mỗi nhà dân +5, tối đa 50)
+var _top_hud: Array = []          # icon + số tài nguyên của mình (ẩn khi xem 2 máy)
 var _unit_label: Label           # HUD: số unit / cap
 # ===== AI (phe ai_team) + trạng thái trận =====
 var _ai_t := 0.0                 # nhịp suy nghĩ AI
@@ -397,11 +398,14 @@ func _load_volumes() -> void:
 	if cfg.load(SETTINGS_PATH) == OK:
 		_music_vol = clampf(cfg.get_value("audio", "music", 1.0), 0.0, 1.0)
 		_sfx_vol = clampf(cfg.get_value("audio", "sfx", 1.0), 0.0, 1.0)
+		_show_fps = bool(cfg.get_value("video", "fps", false))
+		if _fps_label != null: _fps_label.visible = _show_fps
 
 func _save_volumes() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("audio", "music", _music_vol)
 	cfg.set_value("audio", "sfx", _sfx_vol)
+	cfg.set_value("video", "fps", _show_fps)
 	cfg.save(SETTINGS_PATH)
 
 # Fit camera để THẤY HẾT đảo + chừa lề nước quanh (đảo ko chạm viền màn hình).
@@ -857,7 +861,7 @@ func _send(cmd: Dictionary) -> String:       # lệnh cho các lính đang chọ
 	return send_command(cmd)
 
 # Nút điều khiển trên màn hình (CanvasLayer → cố định, ko bị camera zoom).
-const GAME_VERSION := "v0.1 build 8"
+const GAME_VERSION := "v0.1 build 9"
 
 func _build_ui() -> void:
 	var cl := CanvasLayer.new()
@@ -874,14 +878,14 @@ func _build_ui() -> void:
 	_fps_label = Label.new()
 	_fps_label.add_theme_font_size_override("font_size", 44)
 	_fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_fps_label.position = Vector2(get_viewport().get_visible_rect().size.x - 240, 24)
+	_fps_label.position = Vector2(get_viewport().get_visible_rect().size.x - 240, 63)
 	_fps_label.size = Vector2(210, 50)
 	_fps_label.visible = _show_fps
 	cl.add_child(_fps_label)
 	# Đồng hồ thời gian trận — cạnh nút Settings (gear ở 30,30 cỡ 110)
 	_time_label = Label.new()
 	_time_label.add_theme_font_size_override("font_size", 52)
-	_time_label.position = Vector2(160, 44); _time_label.size = Vector2(260, 60)
+	_time_label.position = Vector2(160, 58); _time_label.size = Vector2(260, 60)
 	_time_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	cl.add_child(_time_label)
 	# HUD: 3 loại resource (Gỗ / Vàng / Thịt), icon + số, ở GIỮA-TRÊN màn hình
@@ -903,12 +907,14 @@ func _build_ui() -> void:
 		icon.custom_minimum_size = Vector2(s, s); icon.size = Vector2(s, s)
 		icon.position = Vector2(x0 + i * gap + (isz - s) * 0.5, 16 + (isz - s) * 0.5)
 		cl.add_child(icon)
+		_top_hud.append(icon)
 		var lbl := Label.new()
 		lbl.add_theme_font_size_override("font_size", 64)
 		lbl.text = str(team_res[local_team][key])
 		lbl.position = Vector2(x0 + i * gap + isz - 4, 48)
 		cl.add_child(lbl)
 		_res_labels[key] = lbl
+		_top_hud.append(lbl)
 	# HUD UNIT: icon DÂN (avatar) + số unit / cap
 	var uicon := TextureRect.new()
 	uicon.texture = load(ART + "UI Elements/Human Avatars/Avatars_05.png")
@@ -921,10 +927,11 @@ func _build_ui() -> void:
 	_unit_label.add_theme_font_size_override("font_size", 64)
 	_unit_label.position = Vector2(x0 + 3 * gap + isz - 4, 48)
 	cl.add_child(_unit_label)
+	_top_hud.append_array([uicon, _unit_label])
 	# Nút CÀI ĐẶT: CHỈ icon bánh răng, KHÔNG nền nút
 	var sbtn := Button.new(); sbtn.flat = true
 	sbtn.icon = load(ART + "UI Elements/Icons/Icon_10.png"); sbtn.expand_icon = true
-	sbtn.position = Vector2(30, 30); sbtn.custom_minimum_size = Vector2(110, 110); sbtn.size = Vector2(110, 110)
+	sbtn.position = Vector2(30, 33); sbtn.custom_minimum_size = Vector2(110, 110); sbtn.size = Vector2(110, 110)
 	sbtn.focus_mode = Control.FOCUS_NONE
 	sbtn.process_mode = Node.PROCESS_MODE_ALWAYS   # bấm được kể cả sau GAME OVER / khi pause
 	sbtn.pressed.connect(func(): play_sfx("click"); _on_settings())
@@ -1215,7 +1222,7 @@ func respawn_resource(kind: String) -> void:
 # Bảng CÀI ĐẶT: nền SpecialPaper + thanh âm lượng Nhạc & Âm thanh.
 func _build_settings(cl: CanvasLayer) -> void:
 	var vp := get_viewport().get_visible_rect().size
-	var w := 1160.0; var h := 940.0   # GẤP ĐÔI (nhìn trên điện thoại cho rõ)
+	var w := 1160.0; var h := 1150.0   # GẤP ĐÔI (nhìn trên điện thoại cho rõ)
 	# Nền mờ phủ TOÀN màn hình (che mọi banner) khi mở Settings
 	_modal_dim = ColorRect.new()
 	_modal_dim.color = Color(0, 0, 0, 0.55)
@@ -1250,19 +1257,34 @@ func _build_settings(cl: CanvasLayer) -> void:
 	res.focus_mode = Control.FOCUS_NONE; _style_btn(res)
 	res.pressed.connect(func(): play_sfx("click"); _close_settings())
 	_settings_panel.add_child(res)
+	var mm := Button.new(); mm.text = "Main Menu"; mm.add_theme_font_size_override("font_size", 56)
+	mm.position = Vector2(80, 280); mm.custom_minimum_size = Vector2(490, 150); mm.size = Vector2(490, 150)
+	mm.focus_mode = Control.FOCUS_NONE; _style_btn(mm)
+	mm.pressed.connect(func(): play_sfx("click"); menu._on_menu_pressed())
+	_settings_panel.add_child(mm)
+	var fps := Button.new(); fps.text = "FPS: On" if _show_fps else "FPS: Off"; fps.add_theme_font_size_override("font_size", 56)
+	fps.position = Vector2(590, 280); fps.custom_minimum_size = Vector2(490, 150); fps.size = Vector2(490, 150)
+	fps.focus_mode = Control.FOCUS_NONE; _style_btn(fps)
+	fps.pressed.connect(func():
+		play_sfx("click")
+		_show_fps = not _show_fps
+		fps.text = "FPS: On" if _show_fps else "FPS: Off"
+		if _fps_label != null: _fps_label.visible = _show_fps
+		_save_volumes())
+	_settings_panel.add_child(fps)
 	# 2 thanh âm lượng (gấp đôi)
-	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/Icon_12.png", 380.0, 128.0, linear_to_db(maxf(_music_vol, 0.0001)), _set_music_vol))
-	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/volume.png", 540.0, 192.0, linear_to_db(maxf(_sfx_vol, 0.0001)), _set_sfx_vol))
+	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/Icon_12.png", 520.0, 128.0, linear_to_db(maxf(_music_vol, 0.0001)), _set_music_vol))
+	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/volume.png", 680.0, 192.0, linear_to_db(maxf(_sfx_vol, 0.0001)), _set_sfx_vol))
 	# Nút REMOVE ADS (IAP) + RESTORE
 	var rm := Button.new(); rm.add_theme_font_size_override("font_size", 56)
-	rm.position = Vector2(w * 0.5 - 320, 700); rm.custom_minimum_size = Vector2(640, 150); rm.size = Vector2(640, 150)
+	rm.position = Vector2(w * 0.5 - 320, 850); rm.custom_minimum_size = Vector2(640, 150); rm.size = Vector2(640, 150)
 	rm.focus_mode = Control.FOCUS_NONE; _style_btn(rm)
 	_remove_ads_btn = rm
 	_refresh_remove_ads_btn()
 	rm.pressed.connect(_on_remove_ads_pressed)
 	_settings_panel.add_child(rm)
 	var rs := Button.new(); rs.text = "Restore"; rs.add_theme_font_size_override("font_size", 40)
-	rs.position = Vector2(w * 0.5 - 180, 858); rs.custom_minimum_size = Vector2(360, 78); rs.size = Vector2(360, 78)
+	rs.position = Vector2(w * 0.5 - 180, 1020); rs.custom_minimum_size = Vector2(360, 78); rs.size = Vector2(360, 78)
 	rs.focus_mode = Control.FOCUS_NONE; _style_btn(rs)
 	rs.pressed.connect(func() -> void:
 		await BillingManager.restore_purchases()
@@ -2810,13 +2832,13 @@ func scatter_decorations(world: Node2D) -> void:
 	_grass_cells = grass; _interior_cells = interior; _grass_set = grass_set   # lưu để RESPAWN resource
 	var used := {}
 	# CÂY mọc thành CỤM (rừng): mỗi cụm 1 LOẠI cây, gom quanh 1 tâm. Ưu tiên ô interior.
-	var tree_target := 75
+	var tree_target := 180
 	var tcount := 0
 	for center in interior:
 		if tcount >= tree_target: break
 		if used.has(center): continue
 		var ttype := rng.randi() % 4              # cả cụm CÙNG loại cây
-		var gsize := 3 + rng.randi() % 6          # 3..8 cây / cụm
+		var gsize := 4 + rng.randi() % 7          # 4..10 cây / cụm
 		var placed := 0
 		for dx in range(-2, 3):
 			for dy in range(-2, 3):
@@ -2834,7 +2856,7 @@ func scatter_decorations(world: Node2D) -> void:
 		if rng.randf() < 0.7:
 			used[c] = true; world.add_child(make_bush(c))
 	# VÀNG (Pickaxe) / NHÀ (Hammer) / CỪU (Knife) / BỤI / ĐÁ từ ô cỏ còn trống
-	var quota := {"gold": 34, "sheep": 26, "bush": 36, "rock": 44}   # KHÔNG rải nhà dân lẻ (chỉ nhà của 2 căn cứ)
+	var quota := {"gold": 44, "sheep": 32, "bush": 36, "rock": 44}   # KHÔNG rải nhà dân lẻ (chỉ nhà của 2 căn cứ)
 	var order := ["gold", "sheep", "bush", "rock"]
 	var oi := 0
 	for c in grass:
