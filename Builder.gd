@@ -23,12 +23,15 @@ var _kb := 1.0                   # hệ số lớp ĐEN (0 nếu tắt bóng đe
 var _kd := FOG_DIM               # hệ số lớp MỜ (0 nếu tắt sương mù)
 var _fps_label: Label            # hiển thị FPS
 var _menu: Control               # bảng Debug (các toggle)
-var _res := {"Wood": 0, "Gold": 0, "Meat": 0}   # 3 loại resource
+const TEAM_COLOR := ["Blue", "Red"]
+var local_team := 0              # phe của người ngồi ở máy này (0 = Xanh, 1 = Đỏ)
+var ai_team: int:
+	get: return 1 - local_team
+var team_res: Array = [{"Wood": 0, "Gold": 0, "Meat": 0}, {"Wood": 0, "Gold": 0, "Meat": 0}]   # kho resource theo phe
 var _res_labels := {}            # "Wood"/"Gold"/"Meat" -> Label trên HUD
-var _unit_cap := 10              # sức chứa unit (mỗi nhà dân +5, tối đa 50)
+var team_cap: Array = [10, 10]     # sức chứa unit theo phe (mỗi nhà dân +5, tối đa 50)
 var _unit_label: Label           # HUD: số unit / cap
-# ===== AI quân ĐỎ + trạng thái trận =====
-var _ai_res := {"Wood": 10, "Gold": 0, "Meat": 10}   # kho resource của AI
+# ===== AI (phe ai_team) + trạng thái trận =====
 var _ai_t := 0.0                 # nhịp suy nghĩ AI
 var _ai_train_t := 3.0           # đếm lùi tới lượt huấn luyện lính kế tiếp
 var _ai_income_t := 10.0         # đếm lùi tới đợt +1 gỗ +1 thịt (mỗi 10s)
@@ -128,6 +131,7 @@ func dbg(cell: Vector2i, idx: int, col: Color, sz: int) -> void:
 	_cells[cell] = {"idx": idx, "c": col, "s": sz}   # last-write-wins: mỗi ô 1 số (tile đang hiện)
 
 func _ready() -> void:
+	if "--team=1" in OS.get_cmdline_user_args(): local_team = 1   # thử chơi phe Đỏ (debug)
 	RenderingServer.set_default_clear_color(Color(0.16, 0.44, 0.62))
 
 	_cam = Camera2D.new()
@@ -233,7 +237,7 @@ func _fit_camera() -> void:
 func _init_camera(_world: Node2D) -> void:
 	var sum := Vector2.ZERO; var n := 0
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == 0:
+		if is_instance_valid(f) and f.team == local_team:
 			sum += f.position; n += 1
 	var center: Vector2 = (sum / n) if n > 0 else Vector2.ZERO
 	var vp := get_viewport().get_visible_rect().size
@@ -299,7 +303,7 @@ func _setup_fog(x0: int, y0: int, w: int, h: int) -> void:
 	_gen.add_child(_fog)
 	# BAKE NHÀ 1 lần: vùng quanh nhà CỦA MÌNH (team 0) luôn sáng (căn cứ địch giữ nguyên bóng đêm)
 	for r in get_tree().get_nodes_in_group("building"):
-		if is_instance_valid(r) and r.team == 0:
+		if is_instance_valid(r) and r.team == local_team:
 			_stamp(r.global_position, HOUSE_SIGHT, int(r.get_instance_id()), true)
 	_update_fog()
 
@@ -370,7 +374,7 @@ func _stamp(wpos: Vector2, rad_cells: float, sd: int, perm := false) -> void:
 func _unit_sig() -> int:
 	var sig := 0
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == 0 and not f.is_dead():
+		if is_instance_valid(f) and f.team == local_team and not f.is_dead():
 			var c := hmap.cell_of(f.position)
 			sig = sig * 131071 + c.x * 8191 + c.y
 	return sig
@@ -388,7 +392,7 @@ func _update_fog() -> void:
 	_lit_idx.clear()
 	# 2) vén sương quanh quân XANH (NHÀ đã bake sẵn 1 lần, ko cần stamp lại)
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == 0 and not f.is_dead():
+		if is_instance_valid(f) and f.team == local_team and not f.is_dead():
 			_stamp(f.position, SIGHT, int(f.get_instance_id()))
 	_prev_lit = _lit_idx.duplicate()
 	_fog_img.set_data(_fpw, _fph, false, Image.FORMAT_RGBA8, _fogbytes)
@@ -432,10 +436,10 @@ func _hide_in_fog() -> void:
 	var active: bool = _fog_active()
 	for f in get_tree().get_nodes_in_group("fighter"):
 		if not is_instance_valid(f): continue
-		f.visible = (not active) or (f.team == 0) or (_lit_at(f.position) >= LIT_THRESH)
+		f.visible = (not active) or (f.team == local_team) or (_lit_at(f.position) >= LIT_THRESH)
 	for b in get_tree().get_nodes_in_group("building"):   # NHÀ ĐỊCH: chỉ hiện khi đang SÁNG (fog → ẩn)
 		if not is_instance_valid(b): continue
-		b.visible = (not active) or (b.team == 0) or (_lit_at(b.global_position) >= LIT_THRESH)
+		b.visible = (not active) or (b.team == local_team) or (_lit_at(b.global_position) >= LIT_THRESH)
 	for r in get_tree().get_nodes_in_group("resource"):
 		if is_instance_valid(r) and str(r.get_meta("tool", "")) == "Knife":   # CỪU (động)
 			r.visible = (not active) or (_lit_at(r.global_position) >= LIT_THRESH)
@@ -507,7 +511,7 @@ func _handle_tap(w: Vector2, dbl_hint: bool) -> void:
 	# 2) Chạm trúng NHÀ
 	var bld := _building_at(w)
 	if bld != null:
-		if bld.team != 0:                       # nhà ĐỊCH → cả nhóm đánh
+		if bld.team != local_team:                       # nhà ĐỊCH → cả nhóm đánh
 			if have:
 				for u in _selected:
 					if is_instance_valid(u): u.command_attack(bld)
@@ -568,7 +572,7 @@ func _resource_at(w: Vector2) -> Node2D:
 func _fighter_at(w: Vector2) -> Fighter:
 	var best: Fighter = null; var bd := 1e9
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if not is_instance_valid(f) or f.team != 0: continue    # chỉ chọn được quân XANH (người chơi)
+		if not is_instance_valid(f) or f.team != local_team: continue    # chỉ chọn được quân phe mình
 		var dx: float = abs(w.x - f.position.x)
 		var dy: float = w.y - f.position.y                      # thân ở TRÊN chân
 		if dx < 30.0 and dy < 12.0 and dy > -78.0:
@@ -589,7 +593,7 @@ func _building_at(w: Vector2) -> Node2D:                      # bất kỳ nhà 
 func _enemy_at(w: Vector2) -> Fighter:                        # tìm lính ĐỊCH (đỏ, team 1) tại điểm click
 	var best: Fighter = null; var bd := 1e9
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if not is_instance_valid(f) or f.team == 0 or f.is_dead(): continue
+		if not is_instance_valid(f) or f.team == local_team or f.is_dead(): continue
 		var dx: float = abs(w.x - f.position.x)
 		var dy: float = w.y - f.position.y                      # thân ở TRÊN chân
 		if dx < 30.0 and dy < 12.0 and dy > -78.0:
@@ -614,7 +618,7 @@ func _select_group(f: Fighter) -> void:
 	_clear_selection()
 	var r2: float = (SIGHT * PPU) * (SIGHT * PPU)
 	for o in get_tree().get_nodes_in_group("fighter"):
-		if not is_instance_valid(o) or o.team != 0 or o.is_dead(): continue
+		if not is_instance_valid(o) or o.team != local_team or o.is_dead(): continue
 		if o.kind != f.kind: continue
 		if f.position.distance_squared_to(o.position) <= r2:
 			_selected.append(o); o.set_selected(true)
@@ -689,7 +693,7 @@ func _build_ui() -> void:
 		cl.add_child(icon)
 		var lbl := Label.new()
 		lbl.add_theme_font_size_override("font_size", 64)
-		lbl.text = str(_res[key])
+		lbl.text = str(team_res[local_team][key])
 		lbl.position = Vector2(x0 + i * gap + isz - 4, 48)
 		cl.add_child(lbl)
 		_res_labels[key] = lbl
@@ -781,7 +785,7 @@ func _mk_build_slot(t: String, info: Dictionary) -> Control:
 	slot.add_child(bg)
 	var bsheet: String = info.get("sheet", "House1")
 	var img := TextureRect.new()
-	img.texture = load(ART + "Buildings/Blue Buildings/%s.png" % bsheet)
+	img.texture = load(ART + "Buildings/%s Buildings/%s.png" % [TEAM_COLOR[local_team], bsheet])
 	img.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	img.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	img.position = Vector2(18, 6); img.size = Vector2(264, 128)
@@ -948,26 +952,26 @@ func _update_prod_cards() -> void:
 func _unit_count() -> int:
 	var n := 0
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == 0 and not f.is_dead(): n += 1
+		if is_instance_valid(f) and f.team == local_team and not f.is_dead(): n += 1
 	return n
 
 func _total_queued() -> int:   # CHỈ đếm hàng đợi của NGƯỜI CHƠI (team 0), ko tính nhà AI
 	var n := 0
 	for b in get_tree().get_nodes_in_group("building"):
-		if is_instance_valid(b) and b.team == 0 and b.has_method("queue_count"): n += b.queue.size()
+		if is_instance_valid(b) and b.team == local_team and b.has_method("queue_count"): n += b.queue.size()
 	return n
 
 func _buy_unit(b, kind: String) -> void:
 	if not is_instance_valid(b): return
 	var info: Dictionary = UNIT_INFO[kind]
-	if _unit_count() + _total_queued() >= _unit_cap:
+	if _unit_count() + _total_queued() >= team_cap[local_team]:
 		_show_msg("Population full! (build more Houses)"); return
 	for k in info["cost"]:
-		if _res.get(k, 0) < int(info["cost"][k]):
+		if team_res[local_team].get(k, 0) < int(info["cost"][k]):
 			_show_msg("Not enough %s!" % str(RES_VN.get(k, k))); return
 	for k in info["cost"]:
-		_res[k] -= int(info["cost"][k])
-		if _res_labels.has(k): _res_labels[k].text = str(_res[k])
+		team_res[local_team][k] -= int(info["cost"][k])
+		if _res_labels.has(k): _res_labels[k].text = str(team_res[local_team][k])
 	b.enqueue(kind, float(info["time"]))
 
 func _cancel_unit(b, kind: String) -> void:
@@ -975,18 +979,18 @@ func _cancel_unit(b, kind: String) -> void:
 	if b.cancel_one(kind):                       # hủy 1 → TRẢ resource
 		var info: Dictionary = UNIT_INFO[kind]
 		for k in info["cost"]:
-			_res[k] = _res.get(k, 0) + int(info["cost"][k])
-			if _res_labels.has(k): _res_labels[k].text = str(_res[k])
+			team_res[local_team][k] = team_res[local_team].get(k, 0) + int(info["cost"][k])
+			if _res_labels.has(k): _res_labels[k].text = str(team_res[local_team][k])
 
 func spawn_unit_front(b, kind: String) -> void:   # unit ĐI RA TỪ cửa nhà rồi dừng ở ô trống phía trước
 	if not is_instance_valid(b): return
 	var cell := nearest_free(b.cell.x, b.cell.y + b.foot + 1)
-	var f := _make_fighter(_world, b.team, ("Blue" if b.team == 0 else "Red"), kind, cell)
+	var f := _make_fighter(_world, b.team, TEAM_COLOR[b.team], kind, cell)
 	# sinh ra ở CHÂN nhà (cửa) rồi tự đi xuống ô trống → trông như bước ra khỏi nhà
 	f.position = b.global_position + Vector2(0, b.foot * PPU)
 	f.command_move(Vector2(cell.x + 0.5, cell.y + 0.5) * PPU)
 	play_sfx("spawn", f.position)
-	if b.team == 0: _update_unit_hud()
+	if b.team == local_team: _update_unit_hud()
 
 # Cạn resource → mọc lại 1 cái cùng loại ở ô cỏ trống NGẪU NHIÊN khác.
 func respawn_resource(kind: String) -> void:
@@ -1237,18 +1241,18 @@ func _set_sfx_vol(v: float) -> void:
 	_save_volumes()
 
 func add_resource(type: String, n: int) -> void:   # nông dân giao hàng → +n đúng loại + cập nhật HUD
-	if not _res.has(type): return
-	_res[type] += n
-	if _res_labels.has(type): _res_labels[type].text = str(_res[type])
+	if not team_res[local_team].has(type): return
+	team_res[local_team][type] += n
+	if _res_labels.has(type): _res_labels[type].text = str(team_res[local_team][type])
 
 # Giao hàng theo ĐỘI: XANH (0) → kho người chơi + HUD + "+1" bay lên; ĐỎ (1) → kho AI.
 func deliver(team: int, type: String, n: int, pos: Vector2) -> void:
-	if team == 0:
+	if team == local_team:
 		add_resource(type, n)
 		float_gain(pos, type)
 		play_sfx("coin", pos)
 	else:
-		_ai_res[type] = _ai_res.get(type, 0) + n
+		team_res[team][type] = team_res[team].get(type, 0) + n
 
 const _RES_ICON := {
 	"Wood": "Pawn and Resources/Wood/Wood Resource/Wood Resource.png",
@@ -1284,8 +1288,8 @@ func _update_unit_hud() -> void:
 	if _unit_label == null: return
 	var n := 0
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if is_instance_valid(f) and f.team == 0 and not f.is_dead(): n += 1
-	_unit_label.text = "%d/%d" % [n, _unit_cap]
+		if is_instance_valid(f) and f.team == local_team and not f.is_dead(): n += 1
+	_unit_label.text = "%d/%d" % [n, team_cap[local_team]]
 
 func _update_build_panel() -> void:   # hiện bảng XÂY khi nhóm chọn có nông dân
 	if _build_panel == null: return
@@ -1299,7 +1303,7 @@ func _update_build_panel() -> void:   # hiện bảng XÂY khi nhóm chọn có 
 func build_building(type: String) -> void:
 	if not BUILD_INFO.has(type): return
 	var info: Dictionary = BUILD_INFO[type]
-	if _res["Wood"] < int(info["cost"]):
+	if team_res[local_team]["Wood"] < int(info["cost"]):
 		_show_msg("Not enough Wood! (need %d)" % int(info["cost"])); return
 	if not _has_pawn_selected(): return
 	_build_mode = type
@@ -1309,7 +1313,7 @@ func build_building(type: String) -> void:
 	if _ghost != null and is_instance_valid(_ghost): _ghost.queue_free()
 	_ghost = Sprite2D.new()
 	var sheet: String = info.get("sheet", "House1")
-	_ghost.texture = load(ART + "Buildings/Blue Buildings/%s.png" % sheet)
+	_ghost.texture = load(ART + "Buildings/%s Buildings/%s.png" % [TEAM_COLOR[local_team], sheet])
 	_ghost.offset = Vector2(0, feet_offset(_ghost.texture, int(info["w"]), int(info["h"])) + 0.5 * PPU)
 	_ghost.modulate = Color(0.4, 1.0, 0.4, 0.5)
 	_ghost.z_index = 1200
@@ -1359,11 +1363,11 @@ func _update_build_x() -> void:
 func _place_building_at(c: Vector2i) -> void:
 	var type := _build_mode
 	var info: Dictionary = BUILD_INFO[type]
-	if _res["Wood"] < int(info["cost"]):
+	if team_res[local_team]["Wood"] < int(info["cost"]):
 		_show_msg("Not enough Wood!"); _cancel_build(); return
-	_res["Wood"] -= int(info["cost"])
-	if _res_labels.has("Wood"): _res_labels["Wood"].text = str(_res["Wood"])
-	var b := make_building(type, c, 0)   # team 0
+	team_res[local_team]["Wood"] -= int(info["cost"])
+	if _res_labels.has("Wood"): _res_labels["Wood"].text = str(team_res[local_team]["Wood"])
+	var b := make_building(type, c, local_team)
 	_world.add_child(b)
 	_setup_footprint(b, c, int(info["w"]), int(info["h"]))
 	# giao TẤT CẢ nông dân đang chọn đi xây (nhiều nông dân → nhanh hơn)
@@ -1411,7 +1415,7 @@ func make_building(type: String, cell: Vector2i, tm: int, done := false) -> Buil
 	var info: Dictionary = BUILD_INFO[type]
 	var sheet: String = info.get("sheet", "")
 	if type == "house": sheet = "House%d" % (1 + rng.randi() % 3)   # nhà dân random 1/3
-	var clr := "Blue" if tm == 0 else "Red"
+	var clr: String = TEAM_COLOR[tm]
 	var tex: Texture2D = load(ART + "Buildings/%s Buildings/%s.png" % [clr, sheet])
 	var off := feet_offset(tex, int(info["w"]), int(info["h"])) + 0.5 * PPU   # chân nhà sát ĐÁY ô (ngồi trên ô)
 	var b := Building.new()
@@ -1421,8 +1425,8 @@ func make_building(type: String, cell: Vector2i, tm: int, done := false) -> Buil
 	b.add_to_group("occluder")
 	return b
 
-func on_house_built() -> void:   # Building gọi khi xây xong nhà dân → +5 cap
-	_unit_cap = min(50, _unit_cap + 5)
+func on_house_built(team: int) -> void:   # Building gọi khi xây xong nhà dân → +5 cap
+	team_cap[team] = min(50, team_cap[team] + 5)
 	_update_unit_hud()
 
 # ===== DỰNG TRẬN: 2 căn cứ giống hệt nhau (XANH người chơi tây, ĐỎ AI đông) =====
@@ -1502,24 +1506,24 @@ func _ai_tick(delta: float) -> void:
 	_ai_t -= delta
 	if _ai_t > 0.0: return
 	_ai_t = 0.5                                   # suy nghĩ mỗi 0.5s
-	var rc = _castle_of(1)
+	var rc = _castle_of(ai_team)
 	if rc == null: return
 	# thu nhập nhẹ: +1 gỗ +1 thịt mỗi 10s (ngoài ra vẫn phải tự đào)
 	_ai_income_t -= 0.5
 	if _ai_income_t <= 0.0:
 		_ai_income_t = 10.0
-		_ai_res["Wood"] = _ai_res.get("Wood", 0) + 1
-		_ai_res["Meat"] = _ai_res.get("Meat", 0) + 1
+		team_res[ai_team]["Wood"] = team_res[ai_team].get("Wood", 0) + 1
+		team_res[ai_team]["Meat"] = team_res[ai_team].get("Meat", 0) + 1
 	# phân loại lính đỏ + nhà đỏ ĐÃ XÂY XONG (theo loại)
 	var pawns: Array = []; var army: Array = []
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if not is_instance_valid(f) or f.team != 1 or f.is_dead(): continue
+		if not is_instance_valid(f) or f.team != ai_team or f.is_dead(): continue
 		if f.kind == "Pawn": pawns.append(f)
 		else: army.append(f)
 	var built_by := {}            # btype -> [Building đã xây]
 	var constructing: Array = []  # nhà đỏ đang xây
 	for b in get_tree().get_nodes_in_group("building"):
-		if not is_instance_valid(b) or b.team != 1: continue
+		if not is_instance_valid(b) or b.team != ai_team: continue
 		if b.is_built():
 			if not built_by.has(b.btype): built_by[b.btype] = []
 			built_by[b.btype].append(b)
@@ -1531,7 +1535,7 @@ func _ai_tick(delta: float) -> void:
 	var max_construct: int = clampi(pawns.size() / 4, 1, 3)
 	if constructing.size() < max_construct:
 		var nt := _ai_next_building(built_by, inprog)
-		if nt != "" and _ai_res.get("Wood", 0) >= int(BUILD_INFO[nt]["cost"]):
+		if nt != "" and team_res[ai_team].get("Wood", 0) >= int(BUILD_INFO[nt]["cost"]):
 			var nb = _ai_start_build(nt, rc)
 			if nb != null: constructing.append(nb)
 	# 2) NÔNG DÂN: gán "nghề" cố định + bù thợ cho MỌI công trình đang xây (mỗi cái ≤2 thợ)
@@ -1563,7 +1567,7 @@ func _ai_tick(delta: float) -> void:
 		_ai_train_t = 1.0
 		_ai_train_units(rc, built_by, pawns.size(), army.size())
 	# 4) QUÂN SỰ: đủ 10 lính → TRÀN phá Castle liên tục; chưa thì THỦ căn cứ
-	var pc = _castle_of(0)
+	var pc = _castle_of(local_team)
 	var attack: bool = pc != null and army.size() >= AI_ATTACK_MIN
 	var rally: Vector2 = rc.global_position + Vector2(0, 3.0 * PPU)
 	var now: int = Time.get_ticks_msec()
@@ -1602,11 +1606,11 @@ func _ai_tick(delta: float) -> void:
 
 func _ai_afford(cost: Dictionary) -> bool:
 	for k in cost:
-		if _ai_res.get(k, 0) < int(cost[k]): return false
+		if team_res[ai_team].get(k, 0) < int(cost[k]): return false
 	return true
 
 func _ai_pay(cost: Dictionary) -> void:
-	for k in cost: _ai_res[k] = _ai_res.get(k, 0) - int(cost[k])
+	for k in cost: team_res[ai_team][k] = team_res[ai_team].get(k, 0) - int(cost[k])
 
 # Công trình kế tiếp cần xây = loại còn THIẾU nhiều nhất so với mục tiêu (ưu tiên nhà lính > cung > monk).
 func _ai_next_building(built_by: Dictionary, inprog: Dictionary) -> String:
@@ -1623,8 +1627,8 @@ func _ai_start_build(type: String, rc):
 	var ox := rng.randi_range(-11, 11)
 	var oy := rng.randi_range(3, 13)            # phía nam castle, ko chắn
 	var cell := _fit_cell(rc.cell.x + ox, rc.cell.y + oy, int(info["w"]), int(info["h"]))
-	_ai_res["Wood"] = _ai_res.get("Wood", 0) - int(info["cost"])
-	var b := make_building(type, cell, 1, false)   # team 1, ĐANG XÂY
+	team_res[ai_team]["Wood"] = team_res[ai_team].get("Wood", 0) - int(info["cost"])
+	var b := make_building(type, cell, ai_team, false)   # ĐANG XÂY
 	_world.add_child(b)
 	_setup_footprint(b, cell, int(info["w"]), int(info["h"]))
 	return b
@@ -1654,13 +1658,13 @@ func _ai_train_units(rc, built_by: Dictionary, npawns: int, narmy: int) -> void:
 func _ai_queued() -> int:                           # tổng unit đỏ trong hàng đợi
 	var n := 0
 	for b in get_tree().get_nodes_in_group("building"):
-		if is_instance_valid(b) and b.team == 1: n += b.queue.size()
+		if is_instance_valid(b) and b.team == ai_team: n += b.queue.size()
 	return n
 
 func _ai_queued_kind(kind: String) -> int:
 	var n := 0
 	for b in get_tree().get_nodes_in_group("building"):
-		if is_instance_valid(b) and b.team == 1: n += b.queue_count(kind)
+		if is_instance_valid(b) and b.team == ai_team: n += b.queue_count(kind)
 	return n
 
 # Chọn "nghề" cho nông dân MỚI: loại đang ÍT người làm nhất (còn xây nhà → thiên về GỖ).
@@ -1696,7 +1700,7 @@ func _ai_nearest_enemy(pos: Vector2, within_cells: float, prefer_pawn := false):
 	var bp = null; var bpd := rng2     # nông dân gần nhất
 	var bf = null; var bfd := rng2     # lính gần nhất
 	for f in get_tree().get_nodes_in_group("fighter"):
-		if not is_instance_valid(f) or f.team != 0 or f.is_dead(): continue
+		if not is_instance_valid(f) or f.team != local_team or f.is_dead(): continue
 		var dd: float = pos.distance_squared_to(f.position)
 		if f.kind == "Pawn":
 			if dd < bpd: bpd = dd; bp = f
@@ -1838,7 +1842,7 @@ func _process(delta: float) -> void:
 	if _castle_placed and not _match_over:
 		var blue = _castle_of(0); var red = _castle_of(1)
 		if blue == null or red == null:           # 1 castle nổ → kết thúc
-			_end_match(red == null)               # đỏ mất castle → người chơi THẮNG
+			_end_match(_castle_of(1 - local_team) == null)   # địch mất castle → mình THẮNG
 		else:
 			_ai_tick(delta)                       # AI quân đỏ suy nghĩ
 	_update_occluders(delta)   # cây/nhà che lính → mờ đi
@@ -1863,9 +1867,8 @@ func build_map() -> void:
 	add_child(_gen)
 	_selected = []   # lính cũ đã bị free
 	_last_sel_f = null
-	_castle_placed = false; _unit_cap = 10   # castle (5) + 1 nhà dân (5)
+	_castle_placed = false; team_cap = [10, 10]   # castle (5) + 1 nhà dân (5)
 	_match_over = false; _match_t = 0.0; _ai_tgt = {}; _ai_pawn_tool = {}; _ai_chase_t = {}; _ai_nochase_until = {}; _ai_t = 0.0; _ai_train_t = 3.0; _ai_income_t = 10.0
-	_ai_res = {"Wood": 10, "Gold": 0, "Meat": 10}
 	if _lose_label != null: _lose_label.add_theme_color_override("font_color", Color.WHITE)
 	_build_mode = ""
 	if _ghost != null and is_instance_valid(_ghost): _ghost.queue_free()
@@ -1875,8 +1878,8 @@ func build_map() -> void:
 	if _build_panel != null: _build_panel.visible = false
 	if _prod_panel != null: _prod_panel.visible = false
 	_sel_building = null; _prod_cards = {}
-	_res = {"Wood": 10, "Gold": 0, "Meat": 10}   # bắt đầu: 10 gỗ + 10 thịt
-	for k in _res_labels: _res_labels[k].text = str(_res[k])
+	team_res = [{"Wood": 10, "Gold": 0, "Meat": 10}, {"Wood": 10, "Gold": 0, "Meat": 10}]   # bắt đầu: 10 gỗ + 10 thịt
+	for k in _res_labels: _res_labels[k].text = str(team_res[local_team][k])
 
 	# reset toàn bộ state
 	land = {}; plateau = {}; hmap = TSHeight.new()
@@ -2661,7 +2664,7 @@ func _make_fighter(world: Node2D, team: int, color: String, type: String, cell: 
 	world.add_child(f)
 	f.setup(team, color, type, hmap)
 	f.manual = true   # XANH: người chơi ra lệnh; ĐỎ: AI ra lệnh (cùng API command_*)
-	f.ghost = (team == 1 and type == "Pawn")   # nông dân AI đi XUYÊN qua nhà (đỡ kẹt)
+	f.ghost = (team == ai_team and type == "Pawn")   # nông dân AI đi XUYÊN qua nhà (đỡ kẹt)
 	return f
 
 func nearest_free(px: int, py: int) -> Vector2i:

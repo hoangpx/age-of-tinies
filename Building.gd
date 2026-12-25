@@ -174,11 +174,11 @@ func add_build(amount: float) -> void:
 			remove_from_group("construction")
 			_update_bar(); _update_fires()
 			if is_depot or btype == "house": add_to_group("depot")
-			if team == 0 and builder != null and builder.has_method("bake_light"):
+			if builder != null and team == builder.local_team:
 				builder.bake_light(global_position)   # nhà mình xây xong → chỗ đó có ánh sáng
 			if builder != null and builder.has_method("play_sfx"): builder.play_sfx("build_done", global_position)
 			if btype == "house" and builder != null and builder.has_method("on_house_built"):
-				builder.on_house_built()
+				builder.on_house_built(team)
 	elif hp < max_hp:                          # SỬA NHÀ: 5 máu/giây mỗi nông dân
 		hp = minf(max_hp, hp + 5.0 * amount)
 		_update_bar(); _update_fires()

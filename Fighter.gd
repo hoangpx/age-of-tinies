@@ -153,7 +153,7 @@ func _build_bar() -> void:
 	bg.position = Vector2(-20, -64)
 	add_child(bg)
 	_bar_fill = ColorRect.new()
-	_bar_fill.color = (Color(0.30, 0.85, 0.35) if team == 0 else Color(0.90, 0.25, 0.22))
+	_bar_fill.color = (Color(0.30, 0.85, 0.35) if builder == null or team == builder.local_team else Color(0.90, 0.25, 0.22))
 	_bar_fill.size = Vector2(40, 6)
 	_bar_fill.position = Vector2(-20, -64)
 	add_child(_bar_fill)
