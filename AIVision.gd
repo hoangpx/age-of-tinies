@@ -170,6 +170,35 @@ func _pick_goal(s: Dictionary, from: Vector2i) -> void:
 		_goal = want
 		_guess_tried = true
 
+# Lùng nốt nhà địch còn khuất: cả toán đi tới một vùng đang tối, từng chặng một.
+var _hunt := Vector2i.ZERO
+var _hunt_field := {}
+var _hunt_at := 0.0
+
+func hunt(group: Vector2, unit: Vector2) -> Vector2:
+	if _hunt_field.is_empty() or game._match_t >= _hunt_at or group.distance_to(game.hmap.center(_hunt)) < 5.0 * PPU or lit(game.hmap.center(_hunt)):
+		var best := Vector2i.ZERO; var bd := INF
+		for i in 80:
+			var c := Vector2i(rng.randi_range(-68, 68), rng.randi_range(-42, 42))
+			if not game.hmap.walkable.get(c, false) or lit(game.hmap.center(c)): continue
+			var d: float = game.hmap.center(c).distance_to(group) + rng.randf() * 900.0 + (1500.0 if seen(game.hmap.center(c)) else 0.0)
+			if d < bd: bd = d; best = c
+		_hunt = best; _hunt_at = game._match_t + 45.0
+		var keep := _field
+		_spread(best)
+		_hunt_field = _field
+		_field = keep
+	var at := _cell(unit)
+	if not _hunt_field.has(at): return game.hmap.center(_hunt)
+	for i in 12:
+		var next := at
+		for o in DIRS:
+			var nb: Vector2i = at + o
+			if _hunt_field.get(nb, 99999) < _hunt_field[next] and game.hmap.step_ok(at, nb): next = nb
+		if next == at: break
+		at = next
+	return game.hmap.center(at)
+
 # Loang khoảng cách từ đích (tìm đường của lính bỏ cuộc khi quá xa nên đi từng chặng).
 func _spread(to: Vector2i) -> void:
 	_field = {}

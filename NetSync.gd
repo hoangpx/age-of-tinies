@@ -2,7 +2,8 @@ class_name NetSync
 extends Node
 # Đồng bộ 1v1: máy HOST (Xanh) tính toàn bộ trận; máy KHÁCH (Đỏ) gửi lệnh và hiển thị.
 # Gói tin = var_to_bytes(Dictionary) qua WebSocket (không nhận object).
-#   khách → host : {t:"hello", v} | {t:"cmd", c}
+#   khách → host : {t:"hello"} (vào lại) | {t:"cmd", c}
+#   host → khách : {t:"resync", spawned} sau khi có người vào lại
 #   host → khách : {t:"start", map} | {t:"snap", ...} | {t:"msg", m} | {t:"reject", m}
 
 const SNAP_DT := 0.1
@@ -15,6 +16,7 @@ var is_host := false
 var started := false            # đã vào trận (đã dựng map chung)
 var _snap_t := 0.0
 var _events: Array = []
+var _map := 0
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS   # menu Settings pause cây → mạng vẫn chạy
@@ -26,6 +28,7 @@ func begin(online: Online, side: int) -> void:
 	link.packet.connect(_on_bytes)
 	if is_host:
 		var map: int = game._gen_count
+		_map = map
 		_send({"t": "start", "map": map})
 		game.start_online(map, 0)
 		_events.clear()
@@ -33,6 +36,14 @@ func begin(online: Online, side: int) -> void:
 
 func send_final() -> void:
 	if started: _send(snapshot())
+
+func hello() -> void:          # máy khách: xin lại trạng thái
+	_send({"t": "hello"})
+
+func resync() -> void:         # máy tính trận: gửi lại những gì máy kia có thể đã lỡ
+	if not is_host or not started: return
+	_send({"t": "resync", "spawned": game._spawned})
+	_send(snapshot())
 
 func shutdown() -> void:
 	started = false
@@ -59,14 +70,24 @@ func _on_bytes(bytes: PackedByteArray) -> void:
 	if not d is Dictionary: return
 	var t := str(d.get("t", ""))
 	if is_host:
-		if t == "cmd" and started and d.get("c") is Dictionary:
+		if t == "hello" and started:
+			_send({"t": "start", "map": _map})
+			resync()
+		elif t == "cmd" and started and not game.net_hold and d.get("c") is Dictionary:
 			var err: String = game.cmds.run(1, d["c"])
 			if err != "" and err != Commands.IGNORED: _send({"t": "msg", "m": err})
 	else:
 		match t:
 			"start":
-				game.start_online(int(d["map"]), 1)
-				started = true
+				if not started:
+					game.start_online(int(d["map"]), 1)
+					started = true
+			"resync":
+				if started:
+					for e in d["spawned"]:
+						if game.cmds.node_of(e[0]) == null:
+							game.cmds.set_next_id(e[0])
+							game.spawn_resource(e[1], e[2])
 			"snap":
 				if started: apply(d)
 			"msg": game._show_msg(str(d["m"]))

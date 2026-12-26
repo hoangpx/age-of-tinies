@@ -5,6 +5,9 @@ import { DurableObject } from "cloudflare:workers";
 const ACCEPT_MS = 10000;
 const WINDOW_BASE = 3;        // chênh số trận dương cho phép lúc mới tìm
 const WINDOW_PER_SEC = 0.5;   // chờ càng lâu càng nới
+const GRACE_MS = 60000;       // rớt mạng giữa trận: giữ trận chừng này để vào lại
+const SILENT_MS = 12000;      // bản có nhịp tim mà im lâu hơn thế → coi như rớt
+const WATCH_MS = 4000;
 
 export default {
   async fetch(request, env) {
@@ -50,6 +53,7 @@ export class Lobby extends DurableObject {
     if (typeof data !== "string") return this.relay(a, data);
     let m;
     try { m = JSON.parse(data); } catch { return; }
+    if (m.t === "ping") { this.set(ws, { seen: Date.now() }); return this.send(ws, { t: "pong" }); }
     if (m.t === "auth") return this.auth(ws, m);
     if (!a.pid) return;
     switch (m.t) {
@@ -87,9 +91,35 @@ export class Lobby extends DurableObject {
       this.set(old, { pid: null, state: "new" });
       old.close(4000, "Signed in from another window");
     }
-    this.set(ws, { pid: id, name, v: String(m.v || ""), state: "idle", match: null });
+    const rc = m.rc === 1;        // bản game biết vào lại trận
+    this.set(ws, { pid: id, name, v: String(m.v || ""), rc, seen: null, state: "idle", match: null });
     this.send(ws, { t: "welcome", me: this.profile(p) });
+    if (rc) await this.resume(ws, id, String(m.match || ""), p);
     this.stats();
+  }
+
+  // Người vừa đăng nhập còn trận dở? Cho vào lại, hoặc báo kết quả nếu trận đã đóng.
+  async resume(ws, pid, had, p) {
+    for (const [key, m] of await this.ctx.storage.list({ prefix: "match:" })) {
+      if (m.state !== "playing" || !m.pids.includes(pid)) continue;
+      const id = key.slice(6);
+      const side = m.pids.indexOf(pid);
+      const peer = m.pids[1 - side];
+      this.set(ws, { state: "playing", side, peer, match: id });
+      // máy tính trận (side 0) mà mở lại app thì mất trạng thái trận → xử thua
+      if (had !== id && side === 0) return this.finish(id, m, 1);
+      if (m.away) delete m.away[pid];
+      await this.ctx.storage.put(key, m);
+      const o = await this.ctx.storage.get("player:" + peer);
+      this.send(ws, { t: "rejoin", match: id, side, opponent: { name: o.name, wins: o.wins, losses: o.losses } });
+      const s = this.socketOf(peer);
+      if (s && this.att(s).match === id) this.send(s, { t: "peer_back" });
+      if (m.away && m.away[peer]) this.send(ws, { t: "peer_away", seconds: Math.max(0, Math.round((m.away[peer] - Date.now()) / 1000)) });
+      return this.schedule();
+    }
+    if (!had) return;
+    if (p.last && p.last.match === had) this.send(ws, { t: "rating", match: had, won: p.last.won, me: this.profile(p) });
+    else this.send(ws, { t: "gone", match: had });
   }
 
   // ---------- ghép trận: cặp đang chờ có số trận dương gần nhau nhất (cùng phiên bản game) ----------
@@ -130,8 +160,10 @@ export class Lobby extends DurableObject {
   async schedule() {
     const queued = this.players().filter((w) => this.att(w).state === "queued").length;
     const pending = [...(await this.ctx.storage.list({ prefix: "match:" })).values()].filter((m) => m.state === "pending");
+    const playing = [...(await this.ctx.storage.list({ prefix: "match:" })).values()].some((m) => m.state === "playing");
     let at = Infinity;
-    if (queued >= 2) at = Date.now() + 1000;
+    if (playing) at = Date.now() + WATCH_MS;
+    if (queued >= 2) at = Math.min(at, Date.now() + 1000);
     for (const m of pending) at = Math.min(at, m.deadline);
     if (at !== Infinity) await this.ctx.storage.setAlarm(at);
   }
@@ -139,6 +171,7 @@ export class Lobby extends DurableObject {
   async alarm() {
     for (const [key, m] of await this.ctx.storage.list({ prefix: "match:" })) {
       if (m.state === "pending" && m.deadline <= Date.now()) await this.abort(key.slice(6), null, m.accepted);
+      if (m.state === "playing") await this.watch(key.slice(6));
     }
     await this.matchmake();
     this.stats();
@@ -154,6 +187,7 @@ export class Lobby extends DurableObject {
     }
     await this.ctx.storage.put("match:" + id, m);
     if (m.state !== "playing") return;
+    await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
     // gửi cho máy tính trận (side 0) trước, để nó sẵn sàng khi gói đầu của máy kia tới
     m.pids.forEach((pid, side) => {
       const s = this.socketOf(pid);
@@ -219,6 +253,7 @@ export class Lobby extends DurableObject {
       const won = side === winner;
       delete p.mmr;   // tài khoản tạo từ bản cũ
       if (won) p.wins++; else p.losses++;
+      p.last = { match: id, won };   // người đang rớt mạng vào lại còn biết kết quả
       await this.ctx.storage.put(keys[side], p);
       const s = this.socketOf(m.pids[side]);
       if (s) {
@@ -228,12 +263,48 @@ export class Lobby extends DurableObject {
     }
   }
 
-  // Mất kết nối: đang chờ Accept thì hủy lời mời, đang đánh thì xử thua.
+  // Canh trận đang đánh: ai im lặng quá lâu → tính là rớt; rớt quá hạn → xử thua.
+  async watch(id) {
+    let m = await this.ctx.storage.get("match:" + id);
+    if (!m || m.state !== "playing") return;
+    for (const pid of m.pids) {
+      const s = this.socketOf(pid);
+      if (!s) continue;
+      const a = this.att(s);
+      if (a.match !== id || !a.seen || Date.now() - a.seen <= SILENT_MS) continue;
+      await this.away(a);
+      this.set(s, { pid: null, state: "new" });
+      try { s.close(4001, "Silent"); } catch { /* đã đóng */ }
+    }
+    m = await this.ctx.storage.get("match:" + id);
+    if (!m || !m.away) return;
+    for (const side of [0, 1]) {
+      const t = m.away[m.pids[side]];
+      if (!t || t > Date.now()) continue;
+      // cả hai cùng mất mạng thì hủy trận, không ai bị tính thua
+      if (m.away[m.pids[1 - side]]) return this.ctx.storage.delete("match:" + id);
+      return this.finish(id, m, 1 - side);
+    }
+  }
+
+  async away(a) {
+    const m = await this.ctx.storage.get("match:" + a.match);
+    if (!m || m.state !== "playing") return;
+    m.away = m.away || {};
+    if (m.away[a.pid]) return;
+    m.away[a.pid] = Date.now() + GRACE_MS;
+    await this.ctx.storage.put("match:" + a.match, m);
+    const peer = this.socketOf(a.peer);
+    if (peer && this.att(peer).match === a.match) this.send(peer, { t: "peer_away", seconds: GRACE_MS / 1000 });
+    await this.schedule();
+  }
+
+  // Mất kết nối: đang chờ Accept thì hủy lời mời, đang đánh thì giữ trận chờ vào lại (bản cũ: xử thua ngay).
   async dropped(ws) {
     const a = this.att(ws);
     if (!a.pid) return;
     if (a.state === "found") await this.abort(a.match, a.pid);
-    else if (a.state === "playing") await this.forfeit(a);
+    else if (a.state === "playing") await (a.rc ? this.away(a) : this.forfeit(a));
   }
 
   async webSocketClose(ws) {

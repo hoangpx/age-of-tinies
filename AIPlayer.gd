@@ -80,6 +80,15 @@ func _sense() -> Dictionary:
 				s.queued_kind[it["kind"]] = s.queued_kind.get(it["kind"], 0) + 1
 		else:
 			s.sites.append(b)
+	# luật mới: phải phá hết nhà. Mất castle thì lấy nhà khác làm chỗ về; castle địch đổ thì nhắm nhà còn lại
+	if s.castle == null:
+		for b in s.mine:
+			if b.built: s.castle = b; break
+	if s.foe_castle == null and s.castle != null:
+		var bd := INF
+		for b in s.foe_blds:
+			var d: float = b.position.distance_squared_to(s.castle.position)
+			if d < bd: bd = d; s.foe_castle = b
 	return s
 
 func _count(s: Dictionary, type: String) -> int:
@@ -451,11 +460,16 @@ func _military(s: Dictionary) -> void:
 	for b in s.foe_blds:
 		if b.built and b.btype == "tower": theirs += 2.0
 	var full: bool = game.team_cap[team] >= 40 and s.pawns.size() + s.army.size() >= game.team_cap[team] - 2
+	if not _push and theirs < 1.0 and army.size() >= 3 and game._match_t > 420.0: _push = true
 	if not _push and army.size() >= (6 if level == EASY else 8) and (mine > theirs * 1.35 + 2.0 or full or (army.size() >= 22 and mine > theirs * 0.9) or (game._match_t > 1100.0 and mine > theirs * 0.9)):
 		_push = true
-	elif _push and (army.size() < 4 or (mine < theirs * 0.7 and not full)):
+	elif _push and ((army.size() < 4 and theirs >= 1.0) or (mine < theirs * 0.7 and not full)):
 		_push = false
 
+	if s.foe_castle == null and game._match_t > 420.0 and army.size() >= 3:   # đập hết nhà đã thấy → đi lùng nốt
+		var from: Vector2 = army[army.size() / 2].position
+		for u in army: _go(u, vis.hunt(from, u.position), "q")
+		return
 	if _push and s.foe_castle != null:
 		var center := Vector2.ZERO
 		for u in army: center += u.position

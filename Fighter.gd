@@ -24,6 +24,10 @@ var garrisoned := false # đang đứng TRÊN chòi canh (cao nguyên ảo)
 var _garr_tower = null   # chòi đang trèo lên (null = ko)
 var _garr_pos := Vector2.ZERO
 var _cmd_target = null  # đích người chơi ra lệnh (Vector2) hoặc null
+var _cached_bld = null   # nhà địch đang trong tầm với (đứng rảnh thì đánh luôn)
+var _spot := Vector2.ZERO   # chỗ đứng đánh nhà đã chọn
+var _spot_of = null
+var _spot_t := 0.0
 var _attack_target = null  # địch ra lệnh ĐÁNH (Fighter HOẶC Building) — đuổi tới đánh tới chết
 var _bob_t := 0.0       # pha nẩy khi đi trên dốc
 var _scan_t := 0.0      # nhịp quét địch/đồng đội (ko quét mỗi frame → O(N²) giảm mạnh)
@@ -534,6 +538,9 @@ func _engage_or_idle(delta: float) -> void:
 		_set_anim("idle"); return            # Pawn ko địch quanh: đứng yên
 	var target := _enemy_cache()
 	if target == null or (target.position - position).length() / CELL > ENGAGE:
+		if _cached_bld != null and is_instance_valid(_cached_bld) and not _cached_bld.is_dead():
+			_spr.flip_h = _cached_bld.position.x < position.x
+			_attack(_cached_bld); return
 		_set_anim("idle"); return
 	_fight(target, delta)
 
@@ -551,6 +558,15 @@ func _enemy_cache_hurt() -> Fighter:
 	if _cached_hurt != null and (not is_instance_valid(_cached_hurt) or _cached_hurt.is_dead() or _cached_hurt.hp >= _cached_hurt.max_hp - 0.5):
 		_cached_hurt = null
 	return _cached_hurt
+
+func _reach_building() -> float: return 1.6 if kind == "Lancer" else 1.1
+
+func _building_in_reach():
+	for b in get_tree().get_nodes_in_group("building"):
+		if b.team == team or b.is_dead() or b.is_queued_for_deletion(): continue
+		var close: bool = position.distance_to(b.position) <= eff_range() * CELL if kind == "Archer" else b.gap(position) <= _reach_building()
+		if close: return b
+	return null
 
 # Tính vector tách (O(N²)) — gọi GIÃN NHỊP, KO mỗi frame. Lưu vào _sep_vec để áp MƯỢT mỗi frame.
 func _compute_sep() -> Vector2:
@@ -624,6 +640,7 @@ func _process(delta: float) -> void:
 	if _scan_t <= 0.0:
 		_scan_t = 0.25
 		_cached_enemy = _nearest_enemy(INF)
+		_cached_bld = _building_in_reach() if (dmg > 0 and kind != "Pawn" and kind != "Monk") else null
 		if kind == "Monk": _cached_hurt = _nearest_hurt_ally()
 	# TÁCH chỉ khi GIỮ CHỖ (đứng/đánh), KO tách khi đang ĐI (đi mà bị đẩy ngang → giằng co → chớp).
 	# Đang đi (_moving frame trước) / đang khai thác (_gather_tool) / nghỉ-bị-vây → bỏ qua tách.
@@ -658,13 +675,16 @@ func _fight(target, delta: float) -> void:
 	if target.has_method("needs_work"):
 		# Cận chiến (Lancer/Pawn/Warrior): đứng NGANG bên hông nhà (sát tường) → mũi giáo/đòn chạm tường.
 		# Cung: bắn từ ô đi-được gần nhà.
-		if kind != "Archer" and target.has_method("build_stand"):
-			var sp: Vector2 = target.build_stand(position)        # ô bên hông, ngang hàng, nhích sát tường
-			if position.distance_to(sp) < 0.6 * CELL:
+		if kind != "Archer":
+			if target.gap(position) <= _reach_building():
 				_spr.flip_h = target.position.x < position.x       # quay mặt vào tường
 				_attack(target)
-			else:
-				_move_toward(sp, delta, "run")
+				return
+			_spot_t -= delta
+			if _spot_of != target or _spot_t <= 0.0:
+				_spot_of = target; _spot_t = 1.0
+				_spot = target.melee_spot(self)
+			_move_toward(_spot, delta, "run")
 			return
 		var dn: float = position.distance_to(target.position) / CELL
 		if dn <= eff_range() + 1.2:

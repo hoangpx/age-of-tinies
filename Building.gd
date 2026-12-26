@@ -15,6 +15,7 @@ var builder = null         # Builder ref (để +cap khi xong nhà dân)
 var hmap = null
 var cell := Vector2i.ZERO
 var foot := 1              # nửa bề ngang footprint (ô) để mở/chặn đường
+var rows := 1              # số hàng nền nhà (tính từ hàng gốc lên bắc)
 var work_pos := Vector2.ZERO   # chỗ nông dân ĐỨNG gõ búa (sát chân nhà)
 var _texw := 0.0; var _texh := 0.0; var _offy := 0.0   # để bắt click trúng HÌNH nhà
 var _fires: Array = []         # ngọn lửa khi nhà bị thương
@@ -174,6 +175,30 @@ func build_stand(from: Vector2) -> Vector2:
 	if lw: return left
 	if rw: return right
 	return work_pos
+
+# Khoảng cách (ô) từ p tới NỀN nhà: lính giáp lá cà đánh được từ mọi phía khi đủ gần.
+func gap(p: Vector2) -> float:
+	var x0 := (cell.x - foot) * 64.0; var x1 := (cell.x + foot + 1) * 64.0
+	var y0 := (cell.y - rows + 1) * 64.0; var y1 := (cell.y + 1) * 64.0
+	return Vector2(maxf(maxf(x0 - p.x, 0.0), p.x - x1), maxf(maxf(y0 - p.y, 0.0), p.y - y1)).length() / 64.0
+
+# Ô sát tường còn trống, gần lính nhất (để đông quân vây quanh chứ không chen một chỗ).
+func melee_spot(me: Node2D) -> Vector2:
+	var best := work_pos; var bs := INF
+	var allies: Array = []
+	for o in me.get_tree().get_nodes_in_group("fighter"):
+		if o != me and o.team == me.team and not o.is_dead() and gap(o.position) <= 1.0: allies.append(o.position)
+	for dy in range(-rows, 2):
+		for dx in range(-foot - 1, foot + 2):
+			if absi(dx) != foot + 1 and dy != 1 and dy != -rows: continue
+			var c := cell + Vector2i(dx, dy)
+			if hmap == null or not hmap.walkable.get(c, false): continue
+			var at := Vector2(c.x + 0.5, c.y + 0.5) * 64.0
+			var sc: float = me.position.distance_to(at) / 64.0 + float((me.get_instance_id() + c.x * 31 + c.y * 17) % 97) / 97.0
+			for a in allies:
+				if at.distance_squared_to(a) < 40.0 * 40.0: sc += 6.0
+			if sc < bs: bs = sc; best = at
+	return best
 
 # Click có trúng HÌNH nhà ko (cả phần thân cao, ko chỉ ô gốc).
 func contains_point(p: Vector2) -> bool:

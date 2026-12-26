@@ -363,6 +363,28 @@ func _on_menu_pressed() -> void:
 	_box.add_child(_row([_button("Leave", _leave), _button("Resume", _stay)]))
 	get_tree().paused = not game.is_online()   # online không được dừng trận
 
+var _hold_label: Label
+var _hold_text := ""
+var _hold_t := 0.0
+
+# Online: trận đứng yên chờ vào lại.
+func show_hold(text: String, seconds: float) -> void:
+	_clear("hold")
+	_hold_text = text; _hold_t = seconds
+	_hold_label = _label("", 64)
+	_box.add_child(_hold_label)
+	_box.add_child(_button("Leave match (counts as a loss)", func(): game.back_to_lobby(), 44, Vector2(0, 100)))
+	_update_hold()
+
+func _update_hold() -> void:
+	_hold_label.text = "%s\n%d" % [_hold_text, int(ceil(maxf(_hold_t, 0.0)))]
+
+func ask_surrender() -> void:
+	_clear("leave")
+	_box.add_child(_label("Surrender this match?\nIt counts as a loss.", 64))
+	_box.add_child(_row([_button("Surrender", func(): get_tree().paused = false; close(); game.surrender()), _button("Keep playing", _stay)]))
+	get_tree().paused = not game.is_online()
+
 func _leave() -> void:
 	get_tree().paused = false
 	game.back_to_lobby()
@@ -400,6 +422,9 @@ func _process(delta: float) -> void:
 	if _accept.visible:
 		_accept_t -= real
 		if _accept_t <= 0.0: _accept.visible = false
+	if page == "hold":
+		_hold_t -= real
+		_update_hold()
 	if online.state == "queued":
 		_queue_t += real
 		_refresh()

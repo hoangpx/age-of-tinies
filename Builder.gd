@@ -47,6 +47,9 @@ var ai_team: int:
 var team_res: Array = [{"Wood": 0, "Gold": 0, "Meat": 0}, {"Wood": 0, "Gold": 0, "Meat": 0}]   # kho resource theo phe
 var _res_labels := {}            # "Wood"/"Gold"/"Meat" -> Label trên HUD
 var team_cap: Array = [10, 10]     # sức chứa unit theo phe (mỗi nhà dân +5, tối đa 50)
+var net_hold := false             # online: đang chờ ai đó vào lại → trận đứng yên
+var _spawned: Array = []          # tài nguyên mọc lại từ đầu trận (để đồng bộ lại cho máy khách)
+var _surrender_btn: Button        # Settings: đầu hàng (chỉ trong trận mình đang chơi)
 var _top_hud: Array = []          # icon + số tài nguyên của mình (ẩn khi xem 2 máy)
 var _unit_label: Label           # HUD: số unit / cap
 # ===== AI (phe ai_team) + trạng thái trận =====
@@ -192,7 +195,22 @@ func _start_lobby() -> void:
 func _on_lobby(m: Dictionary) -> void:
 	match str(m.get("t", "")):
 		"welcome":
-			if auto_bot: online.find_match()
+			if auto_bot and net == null and online.resume_id == "": online.find_match()
+		"net_down":
+			if is_online() and not _match_over: hold("Connection lost.\nReconnecting...", online.GIVE_UP)
+		"peer_away":
+			if is_online() and not _match_over: hold("Opponent disconnected.\nWaiting for them to come back...", float(m["seconds"]))
+		"peer_back":
+			if is_online():
+				release()
+				if net.is_host: net.resync()
+		"rejoin":
+			_rejoin(m)
+		"gone":
+			if is_online() and not _match_over:
+				_match_over = true        # trận đã hủy: không ai bị tính thua
+				back_to_lobby()
+				_show_msg("The match was cancelled", 8.0)
 		"found":
 			if auto_bot: online.accept()
 		"start":
@@ -203,14 +221,17 @@ func _on_lobby(m: Dictionary) -> void:
 			add_child(net)
 			net.begin(online, int(m["side"]))
 		"peer_left":
+			release()
 			if is_online() and not _match_over:
 				_show_msg("Opponent left the match", 8.0)
 				finish_match(local_team)
 		"lost":
+			release()
 			if is_online() and not _match_over:
 				_show_msg("Connection lost", 8.0)
 				finish_match(1 - local_team)
 		"rating":
+			release()
 			if is_online() and not _match_over:   # server chốt trước khi gói cuối tới
 				finish_match(local_team if m["won"] else 1 - local_team)
 			History.set_score(profile, str(m["match"]), int(m["me"]["wins"]) - int(m["me"]["losses"]))
@@ -220,6 +241,32 @@ func _on_lobby(m: Dictionary) -> void:
 				if "--quit" in OS.get_cmdline_user_args():
 					await get_tree().create_timer(1.0, true, false, true).timeout
 					get_tree().quit()
+
+# Vào lại trận sau khi rớt mạng (máy khách mở lại app cũng được: máy tính trận gửi lại tất cả).
+func _rejoin(m: Dictionary) -> void:
+	if net == null:
+		if int(m["side"]) == 0: return
+		online.found = {"opponent": m["opponent"]}
+		menu.close()
+		net = NetSync.new()
+		net.game = self
+		add_child(net)
+		net.begin(online, 1)
+	release()
+	if net.is_host: net.resync()
+	else: net.hello()
+
+func hold(text: String, seconds: float) -> void:
+	net_hold = true
+	if _world != null and is_instance_valid(_world): _world.process_mode = Node.PROCESS_MODE_DISABLED
+	_close_overlays()
+	menu.show_hold(text, seconds)
+
+func release() -> void:
+	if not net_hold: return
+	net_hold = false
+	if _world != null and is_instance_valid(_world) and not _match_over: _world.process_mode = Node.PROCESS_MODE_INHERIT
+	if menu.page == "hold": menu.close()
 
 func back_to_lobby() -> void:
 	if is_online() and not _match_over:           # bỏ trận = thua
@@ -297,6 +344,7 @@ func set_reveal(on: bool) -> void:
 	if on: _show_all_units()
 
 func stop_net() -> void:
+	net_hold = false
 	if net != null:
 		net.shutdown()
 		net.queue_free()
@@ -322,6 +370,10 @@ func start_online(map: int, team: int) -> void:
 		bot.submit = send_command
 		bots = [bot]
 	_show_msg("You are %s" % TEAM_COLOR[team], 4.0)
+
+func surrender() -> void:
+	if _match_over or not (mode == "ai" or mode == "online"): return
+	finish_match(1 - local_team)     # online: báo "mình thua" → server chốt ngay cho cả hai
 
 func finish_match(winner: int) -> void:
 	_winner = winner
@@ -861,7 +913,7 @@ func _send(cmd: Dictionary) -> String:       # lệnh cho các lính đang chọ
 	return send_command(cmd)
 
 # Nút điều khiển trên màn hình (CanvasLayer → cố định, ko bị camera zoom).
-const GAME_VERSION := "v0.1 build 9"
+const GAME_VERSION := "v0.1 build 11"
 
 func _build_ui() -> void:
 	var cl := CanvasLayer.new()
@@ -1206,6 +1258,7 @@ func spawn_resource(kind: String, c: Vector2i) -> void:
 			var s := Sheep.new(); s.position = Vector2(c.x + 0.5, c.y + 0.5) * PPU; s.builder = self
 			_tag_res(s, "Knife"); s.add_to_group("clearable"); _world.add_child(s)
 			s.setup(_grass_set, SEED + c.x * 7 + c.y * 31 + _gen_count)
+	if not Commands.puppet: _spawned.append([cmds._next_id - 1, kind, c])
 	if net != null: net.event(["res", cmds._next_id - 1, kind, c])
 
 # Cạn resource → mọc lại 1 cái cùng loại ở ô cỏ trống NGẪU NHIÊN khác.
@@ -1257,13 +1310,13 @@ func _build_settings(cl: CanvasLayer) -> void:
 	res.focus_mode = Control.FOCUS_NONE; _style_btn(res)
 	res.pressed.connect(func(): play_sfx("click"); _close_settings())
 	_settings_panel.add_child(res)
-	var mm := Button.new(); mm.text = "Main Menu"; mm.add_theme_font_size_override("font_size", 56)
-	mm.position = Vector2(80, 280); mm.custom_minimum_size = Vector2(490, 150); mm.size = Vector2(490, 150)
+	var mm := Button.new(); mm.text = "Main Menu"; mm.add_theme_font_size_override("font_size", 48)
+	mm.position = Vector2(70, 280); mm.custom_minimum_size = Vector2(330, 150); mm.size = Vector2(330, 150)
 	mm.focus_mode = Control.FOCUS_NONE; _style_btn(mm)
 	mm.pressed.connect(func(): play_sfx("click"); menu._on_menu_pressed())
 	_settings_panel.add_child(mm)
-	var fps := Button.new(); fps.text = "FPS: On" if _show_fps else "FPS: Off"; fps.add_theme_font_size_override("font_size", 56)
-	fps.position = Vector2(590, 280); fps.custom_minimum_size = Vector2(490, 150); fps.size = Vector2(490, 150)
+	var fps := Button.new(); fps.text = "FPS: On" if _show_fps else "FPS: Off"; fps.add_theme_font_size_override("font_size", 48)
+	fps.position = Vector2(760, 280); fps.custom_minimum_size = Vector2(330, 150); fps.size = Vector2(330, 150)
 	fps.focus_mode = Control.FOCUS_NONE; _style_btn(fps)
 	fps.pressed.connect(func():
 		play_sfx("click")
@@ -1272,6 +1325,11 @@ func _build_settings(cl: CanvasLayer) -> void:
 		if _fps_label != null: _fps_label.visible = _show_fps
 		_save_volumes())
 	_settings_panel.add_child(fps)
+	_surrender_btn = Button.new(); _surrender_btn.text = "Surrender"; _surrender_btn.add_theme_font_size_override("font_size", 48)
+	_surrender_btn.position = Vector2(415, 280); _surrender_btn.custom_minimum_size = Vector2(330, 150); _surrender_btn.size = Vector2(330, 150)
+	_surrender_btn.focus_mode = Control.FOCUS_NONE; _style_btn(_surrender_btn)
+	_surrender_btn.pressed.connect(func(): play_sfx("click"); _close_settings(); menu.ask_surrender())
+	_settings_panel.add_child(_surrender_btn)
 	# 2 thanh âm lượng (gấp đôi)
 	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/Icon_12.png", 520.0, 128.0, linear_to_db(maxf(_music_vol, 0.0001)), _set_music_vol))
 	_settings_panel.add_child(_mk_vol_row("UI Elements/Icons/volume.png", 680.0, 192.0, linear_to_db(maxf(_sfx_vol, 0.0001)), _set_sfx_vol))
@@ -1428,6 +1486,7 @@ func _on_settings() -> void:
 	if _settings_panel == null: return
 	var show := not _settings_panel.visible
 	_settings_panel.visible = show
+	if _surrender_btn != null: _surrender_btn.disabled = _match_over or not (mode == "ai" or mode == "online")
 	if _modal_dim != null: _modal_dim.visible = show
 	if _lose_label != null: _lose_label.visible = (not show) and _match_over   # ẩn chữ GAME OVER khi mở menu
 	if not show:
@@ -1606,6 +1665,7 @@ func _setup_footprint(b: Building, c: Vector2i, w: int, h: int) -> void:
 	var foot: int = maxi(0, int((float(w) / PPU - 1.0) / 2.0))   # nửa bề ngang (ô)
 	var hrows: int = clampi(int(float(h) / PPU) - 1, 1, 3)       # số hàng SAU nhà (bắc) bị chặn → ko đứng sau
 	b.foot = foot
+	b.rows = hrows
 	_clear_build_cells(c, foot, hrows)   # xóa resource/cây/bụi + ĐẨY lính ra khỏi nền + sau nhà
 	for dy in range(-(hrows - 1), 1):    # chặn cả thân nhà phía sau (bắc) → người ko đi ra sau bị khuất
 		for dx in range(-foot, foot + 1):
@@ -1691,6 +1751,12 @@ func _place_castle_team(world: Node2D, team: int, cell: Vector2i) -> void:
 	world.add_child(b)
 	_setup_footprint(b, cell, 320, 256)
 	_castle_placed = true
+
+# Còn công trình nào đã xây xong không? (móng đang xây không tính)
+func _has_buildings(team: int) -> bool:
+	for b in get_tree().get_nodes_in_group("building"):
+		if b.team == team and b.built and not b.is_queued_for_deletion() and not b.is_dead(): return true
+	return false
 
 # Castle CÒN SỐNG của 1 đội (null nếu đã nổ).
 func _castle_of(team: int):
@@ -2060,20 +2126,20 @@ func _process(delta: float) -> void:
 	if _fps_label != null and _fps_label.visible:
 		_fps_label.text = "FPS: %d" % Engine.get_frames_per_second()
 	if _time_label != null:
-		if not _match_over and _castle_placed: _match_t += delta   # dừng đếm khi hết trận
+		if not _match_over and _castle_placed and not net_hold: _match_t += delta   # dừng đếm khi hết trận
 		_time_label.text = "%d:%02d" % [int(_match_t) / 60, int(_match_t) % 60]
 	_music_fade()
 	_update_prod_cards()   # cập nhật số đang tạo + progress bar trong menu sản xuất
 	if _msg_t > 0.0:
 		_msg_t -= delta
 		if _msg_t <= 0.0 and _msg_label != null: _msg_label.visible = false
-	if _castle_placed and not _match_over and not Commands.puppet:
-		var blue = _castle_of(0); var red = _castle_of(1)
-		if blue == null or red == null:           # 1 castle nổ → kết thúc
-			finish_match(0 if red == null else 1)
+	if _castle_placed and not _match_over and not Commands.puppet and not net_hold:
+		var blue := _has_buildings(0); var red := _has_buildings(1)
+		if not blue or not red:                   # một bên mất HẾT nhà → kết thúc
+			finish_match(0 if not red else 1)
 		elif old_ai:
 			_ai_tick(delta)                       # AI quân đỏ suy nghĩ
-	if _castle_placed and not _match_over:
+	if _castle_placed and not _match_over and not net_hold:
 		for bot in bots: bot.tick(delta)
 	_update_occluders(delta)   # cây/nhà che lính → mờ đi
 	if _fog == null or not is_instance_valid(_fog): return
@@ -2097,7 +2163,7 @@ func build_map() -> void:
 	add_child(_gen)
 	_selected = []   # lính cũ đã bị free
 	_last_sel_f = null
-	_castle_placed = false; team_cap = [10, 10]
+	_castle_placed = false; team_cap = [10, 10]; _spawned = []
 	cmds.reset()   # castle (5) + 1 nhà dân (5)
 	stats = new_stats(); _match_over = false; _winner = -1; _match_t = 0.0; _ai_tgt = {}; _ai_pawn_tool = {}; _ai_chase_t = {}; _ai_nochase_until = {}; _ai_t = 0.0; _ai_train_t = 3.0; _ai_income_t = 10.0
 	if _lose_label != null: _lose_label.add_theme_color_override("font_color", Color.WHITE)

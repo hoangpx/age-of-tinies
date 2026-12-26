@@ -21,6 +21,7 @@ func setup(allowed: Dictionary, seed_v: int) -> void:
 	_spr = AnimatedSprite2D.new()
 	_spr.sprite_frames = sf
 	_spr.offset = Vector2(0, _feet())
+	scale = Vector2(1.35, 1.35)     # to hơn cho cân với người
 	add_child(_spr)
 	_rest()
 

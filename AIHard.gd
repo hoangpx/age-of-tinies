@@ -110,6 +110,15 @@ func _sense() -> Dictionary:
 			s.sites.append(b)
 	for r in game.get_tree().get_nodes_in_group("resource"):
 		if not r.is_queued_for_deletion() and vis.knows_resource(r): s.res.append(r)
+	# luật mới: phải phá hết nhà. Mất castle thì lấy nhà khác làm chỗ về; castle địch đổ thì nhắm nhà còn lại
+	if s.castle == null:
+		for b in s.mine:
+			if b.built: s.castle = b; break
+	if s.foe_castle == null and s.castle != null:
+		var bd := INF
+		for b in s.foe_blds:
+			var d: float = b.position.distance_squared_to(s.castle.position)
+			if d < bd: bd = d; s.foe_castle = b
 	return s
 
 func _count(s: Dictionary, type: String) -> int:
@@ -568,11 +577,16 @@ func _military(s: Dictionary) -> void:
 		if b.built and b.btype == "tower": theirs += 2.0
 	var full: bool = game.team_cap[team] >= 45 and s.pawns.size() + s.army.size() >= game.team_cap[team] - 2
 	var n: int = army.size() + monks.size()
+	if not _push and theirs < 1.0 and n >= 3 and game._match_t > 420.0: _push = true
 	if not _push and n >= 8 and ((n >= P.push_min and mine > theirs * P.push_ratio + 2.0) or mine > theirs * 2.5 + 6.0 or (full and mine > theirs * 0.9) or (game._match_t > 1000.0 and mine > theirs * 0.9)):
 		_push = true
-	elif _push and (n < 5 or (mine < theirs * 0.7 and not full)):
+	elif _push and ((n < 5 and theirs >= 1.0) or (mine < theirs * 0.7 and not full)):
 		_push = false
 
+	if s.foe_castle == null and game._match_t > 420.0 and army.size() >= 3:   # đập hết nhà đã thấy → đi lùng nốt
+		var from: Vector2 = army[army.size() / 2].position
+		for u in army + monks: _go(u, vis.hunt(from, u.position), "q")
+		return
 	if _push and s.foe_castle != null and not army.is_empty():
 		_strike(s, army, monks, focus)
 		return
@@ -601,6 +615,14 @@ func _monks(monks: Array, army: Array, fallback: Vector2) -> void:
 		elif hurt_near: _halt(m)
 		elif far > 2.5: _go(m, goal, "k", 2.0)
 
+# Nhà địch nên đập: gần lính nhất, ưu tiên castle một chút.
+func _hit_for(s: Dictionary, u, main):
+	var best = main; var bd: float = u.position.distance_to(main.position) - 3.0 * PPU
+	for b in s.foe_blds:
+		var d: float = u.position.distance_to(b.position)
+		if d < bd: bd = d; best = b
+	return best
+
 # Đòn quyết định: đi cả khối, gặp quân địch thì dồn hỏa lực, còn lại đập thẳng castle.
 func _strike(s: Dictionary, army: Array, monks: Array, focus: Dictionary) -> void:
 	var goal = s.foe_castle
@@ -612,9 +634,10 @@ func _strike(s: Dictionary, army: Array, monks: Array, focus: Dictionary) -> voi
 	for u in army:
 		var near: Array = _foes_near(s, u.position, 5.0).filter(func(f): return f.kind != "Pawn")
 		# đã tới sát castle: phá castle là thắng, chỉ đánh tên áp sát
-		if u.position.distance_to(goal.position) < 7.0 * PPU:
+		var bld = _hit_for(s, u, goal)
+		if u.position.distance_to(bld.position) < 7.0 * PPU:
 			if near.size() > army.size() * 0.5: _attack(u, _best_target(u, near, focus))
-			else: _attack(u, goal)
+			else: _attack(u, bld)
 			continue
 		if not near.is_empty():
 			_attack(u, _best_target(u, near, focus))
